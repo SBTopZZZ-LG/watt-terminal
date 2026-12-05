@@ -40,7 +40,7 @@ import { borderActive, borderLevel } from './lib/agentControl';
 import type { BorderLevel } from './lib/agentControl';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, transcriptReducer } from './lib/transcript';
 import type { TranscriptItem } from './lib/transcript';
-import { chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, reduceBackgroundEvent } from './lib/chats';
+import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, reduceBackgroundEvent } from './lib/chats';
 import type { ChatRecord } from './lib/chats';
 import { chatBodyShown, loadPanelLayout, panelReducer, panelView, savePanelLayout } from './lib/panelLayout';
 import type { Container, PanelAction } from './lib/panelLayout';
@@ -76,6 +76,7 @@ import { PanelDivider } from './components/PanelDivider';
 import { AgentPanel, Workspace } from './components/AgentPanel';
 import { AgentActivityToast } from './components/AgentActivityToast';
 import { ApprovalToast } from './components/ApprovalToast';
+import { BackgroundAttentionToast } from './components/BackgroundAttentionToast';
 import { HistoryView } from './components/HistoryView';
 import { HelpDialog } from './components/HelpDialog';
 import type { HelpLoad } from './components/HelpDialog';
@@ -253,6 +254,31 @@ export default function App() {
   // The last terminal each chat acted on (approval_request and agent_control true set it): the tab a signal lands on
   // when the event names none. Never set on agent_control false. Lost on a reload, cleared with the chat's signals.
   const lastTerminal = useRef(new Map<string, string>());
+  // Desktop notifications (see attention.ts): sent with the current setting and focus. Failures are handled in attentionClient.
+  // Declared here, above the connect effect, so its handleBackground can notify for a background chat too. The setting is
+  // read through a ref: that effect is registered once, so a later setting change would otherwise never reach it.
+  const notificationsRef = useRef(notifications);
+  useEffect(() => {
+    notificationsRef.current = notifications;
+  });
+  const notifyAttention = (event: AttentionEvent) => {
+    const decision = decideAttention(event, {
+      enabled: notificationsRef.current,
+      focused: windowFocused.current,
+      queueLength: queueRef.current.length,
+    });
+    if (decision !== null) {
+      void sendAttention(decision);
+    }
+  };
+  /** True the first time a key is seen, so each question or approval is notified once. */
+  const firstAttention = (key: string): boolean => {
+    if (attentionKey.current === key) {
+      return false;
+    }
+    attentionKey.current = key;
+    return true;
+  };
   // The UI state file, read at startup. Nothing is written to it until that read has been reconciled (see uiReady).
   const uiLoaded = useRef<Promise<UiState | null> | null>(null);
   const uiReady = useRef(false);
@@ -764,8 +790,9 @@ export default function App() {
 
     /**
      * An event of a chat that is not shown: the terminal it names is told (its border), and the chat's record takes the event
-     * (see chats.ts). Nothing is shown here; the strip's badges re-render. TODO(multi-chat D2): desktop notifications for a
-     * background chat's question, approval or finished turn (the shown chat's are in notifyAttention).
+     * (see chats.ts). The strip's badges re-render and the attention toast names the chat (see backgroundAttention). A
+     * question or an approval notifies once per call: the toast is the in-app path while focused, the desktop notification
+     * only fires when unfocused (see notifyAttention).
      */
     const handleBackground = (ev: WireEvent, chat: string) => {
       if (isSessionEvent(ev)) {
@@ -782,6 +809,16 @@ export default function App() {
         const target = agentTarget(ev, chat);
         if (target !== null) {
           refreshControl(target, chat);
+        }
+      }
+      if (ev.type === 'approval_request') {
+        if (firstAttention(`approval:${ev.call_id}`)) {
+          const shownInstead = showsDisplay(ev.name, ev.reason ?? null);
+          notifyAttention({ type: 'approval', text: shownInstead ? (ev.display ?? ev.text) : ev.text });
+        }
+      } else if (ev.type === 'question_request') {
+        if (firstAttention(`question:${ev.call_id}`)) {
+          notifyAttention({ type: 'question', text: ev.questions[0]?.question ?? '' });
         }
       }
       const terminal = ev.type === 'approval_request' && ev.terminal !== undefined ? tabs.agentLabel(ev.terminal) : null;
@@ -2052,25 +2089,6 @@ export default function App() {
       setSuggestions(saved.items);
     }
   }, [conversationId, suggestPrompts, active, transcript.items]);
-  // Desktop notifications (see attention.ts): sent with the current setting and focus. Failures are handled in attentionClient.
-  const notifyAttention = (event: AttentionEvent) => {
-    const decision = decideAttention(event, {
-      enabled: notifications,
-      focused: windowFocused.current,
-      queueLength: queueRef.current.length,
-    });
-    if (decision !== null) {
-      void sendAttention(decision);
-    }
-  };
-  /** True the first time a key is seen, so each question or approval is notified once. */
-  const firstAttention = (key: string): boolean => {
-    if (attentionKey.current === key) {
-      return false;
-    }
-    attentionKey.current = key;
-    return true;
-  };
   // The window's focus, and a click on a notification (it brings the window forward). Registered once. When a listener
   // cannot be set up, the defaults stay: focused, and a click does nothing.
   useEffect(() => {
@@ -2286,6 +2304,9 @@ export default function App() {
     label: chatLabel(chatOrder, id),
     badges: id === chatId ? shownBadges : chatBadges(chatRecords.current.get(id) ?? emptyRecord()),
   }));
+  // A background chat waiting for the user, for the toast. Read on render like the strip's badges; skipped while a
+  // switch is in flight, when the records are mid-swap.
+  const attention = switching.current ? null : backgroundAttention(chatOrder, chatRecords.current, chatId);
 
   return (
     <ActiveTabContext.Provider value={tab}>
@@ -2472,6 +2493,17 @@ export default function App() {
       )}
       {pendingApprovalItem !== null && !chatBodyShown(panel.open, panelBody) && (
         <ApprovalToast approval={pendingApprovalItem} dock={panel.dock} onApprove={answer} onOpen={showChat} />
+      )}
+      {attention !== null && (
+        <BackgroundAttentionToast
+          label={attention.label}
+          kind={attention.kind}
+          dock={panel.dock}
+          onOpen={() => {
+            switchChat(attention.chatId);
+            showChat();
+          }}
+        />
       )}
       {settingsOpen && (
         <SettingsDialog

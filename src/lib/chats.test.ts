@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  backgroundAttention,
   CHAT_SWITCH_PENDING,
   CHAT_SWITCH_SIDE_BUSY,
   CHAT_SWITCH_SWITCHING,
@@ -85,6 +86,57 @@ describe('reduceBackgroundEvent: queue and request', () => {
     expect(asked.agentReq).toEqual({ kind: 'asking', callId: 'c1', label: 'bash' });
     const ended = reduceBackgroundEvent(asked, { type: 'done' }, 2);
     expect(ended.agentReq).toBeNull();
+  });
+});
+
+describe('backgroundAttention', () => {
+  const approval = (callId: string): WireEvent =>
+    ({ type: 'approval_request', call_id: callId, name: 'run_command', text: 'ls' }) as WireEvent;
+  const question = (callId: string): WireEvent =>
+    ({ type: 'question_request', call_id: callId, questions: [] }) as WireEvent;
+  const records = (entries: Array<[string, WireEvent]>): Map<string, ChatRecord> =>
+    new Map(entries.map(([id, ev]) => [id, reduceBackgroundEvent(busyRecord(), ev, 2)]));
+
+  it('is null when no background chat waits', () => {
+    expect(backgroundAttention(['main', 'c2'], records([]), 'main')).toBeNull();
+    expect(backgroundAttention(['main', 'c2'], records([['c2', approval('a1')]]), 'c2')).toBeNull();
+  });
+
+  it('ignores the shown chat, even with an approval waiting', () => {
+    const r = records([
+      ['main', approval('a0')],
+      ['c2', question('q1')],
+    ]);
+    expect(backgroundAttention(['main', 'c2'], r, 'main')).toEqual({ chatId: 'c2', label: 'Chat 2', kind: 'question' });
+  });
+
+  it('names the first approval in order, skipping the shown chat', () => {
+    const r = records([
+      ['c2', question('q1')],
+      ['c3', approval('a3')],
+      ['c4', approval('a4')],
+    ]);
+    expect(backgroundAttention(['main', 'c2', 'c3', 'c4'], r, 'main')).toEqual({
+      chatId: 'c3',
+      label: 'Chat 3',
+      kind: 'approval',
+    });
+  });
+
+  it('prefers any approval over an earlier question', () => {
+    const r = records([
+      ['c2', question('q1')],
+      ['c3', approval('a3')],
+    ]);
+    expect(backgroundAttention(['main', 'c2', 'c3'], r, 'main')?.kind).toBe('approval');
+  });
+
+  it('falls back to the first question when no approval waits', () => {
+    const r = records([
+      ['c2', question('q1')],
+      ['c3', question('q3')],
+    ]);
+    expect(backgroundAttention(['main', 'c2', 'c3'], r, 'main')).toEqual({ chatId: 'c2', label: 'Chat 2', kind: 'question' });
   });
 });
 

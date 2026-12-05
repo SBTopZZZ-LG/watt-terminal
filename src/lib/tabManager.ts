@@ -267,8 +267,8 @@ export class TabManager {
   }
 
   /**
-   * A new chat (no terminal, a new conversation), with its agent channel attached at once so none of its events are lost.
-   * Resolves with its id. Not used by the UI yet (multi-chat D2).
+   * A new chat (no terminal yet), with its agent channel attached at once so none of its events are lost.
+   * Resolves with its id. Used by newChat, which shows it at once.
    */
   async createChat(): Promise<string> {
     const chatId = await api.createChat();
@@ -418,7 +418,7 @@ export class TabManager {
   /** Starts or re-attaches a terminal's shell, then reads its status into the terminal. */
   private async connectTab(tab: TabController): Promise<Status> {
     await tab.connect();
-    // The chat fields are the default chat's for now. Multi-chat D2 reads the active chat's (see App).
+    // The status read here is the default chat's; switching to another chat reads its own (see swapTo in App, which calls refreshStatus).
     const status = await api.getStatus(CHAT_ID, tab.id);
     tab.applyStatus(status);
     return status;

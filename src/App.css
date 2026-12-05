@@ -5879,6 +5879,61 @@ a {
   outline-offset: 1px;
 }
 
+/*
+ * Background-chat attention: a fixed button shown while a chat that is not shown waits for the user. Same dock
+ * positions as .agent-activity and .approval-toast but above them (bottom ~78px) and below them in z, so it never
+ * covers the shown chat's own toasts. Warn edge for an approval, accent for a question; no animation.
+ */
+.background-attention {
+  position: fixed;
+  z-index: 39;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  padding: 8px 12px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 4px;
+  background: var(--panel);
+  box-shadow: 0 4px 16px var(--shadow);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.background-attention.kind-approval {
+  border-left: 2px solid var(--warn);
+}
+
+.background-attention.kind-question {
+  border-left: 2px solid var(--accent);
+}
+
+.background-attention.dock-right {
+  right: 12px;
+  bottom: 78px;
+}
+
+.background-attention.dock-left {
+  left: 12px;
+  bottom: 78px;
+}
+
+.background-attention-title {
+  flex: 0 0 auto;
+  color: var(--ink-strong);
+  white-space: nowrap;
+}
+
+.background-attention-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
 /* The rail's busy dot: a small pulsing green dot on the collapsed side panel's button. */
 .agent-rail {
   position: relative;

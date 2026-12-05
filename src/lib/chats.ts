@@ -84,6 +84,43 @@ export interface ChatBadges {
   question: boolean;
 }
 
+/** A background chat waiting for the user, for the attention toast: an approval first, else a question. */
+export interface BackgroundAttention {
+  chatId: string;
+  label: string;
+  kind: 'approval' | 'question';
+}
+
+/**
+ * The background chat the toast names: the first non-shown chat in `order` with an approval badge, else the first with
+ * a question badge. Null when no background chat waits. The shown chat's own cards have their toasts already, so it is
+ * never named.
+ */
+export function backgroundAttention(
+  order: readonly string[],
+  records: ReadonlyMap<string, ChatRecord>,
+  shown: string,
+): BackgroundAttention | null {
+  let question: BackgroundAttention | null = null;
+  for (const id of order) {
+    if (id === shown) {
+      continue;
+    }
+    const record = records.get(id);
+    if (record === undefined) {
+      continue;
+    }
+    const badges = chatBadges(record);
+    if (badges.approval) {
+      return { chatId: id, label: chatLabel(order, id), kind: 'approval' };
+    }
+    if (question === null && badges.question) {
+      question = { chatId: id, label: chatLabel(order, id), kind: 'question' };
+    }
+  }
+  return question;
+}
+
 /** The badges of a chat, from its transcript. The same reads as the App's busy, approval and question flags. */
 export function chatBadges(record: Pick<ChatRecord, 'transcript'>): ChatBadges {
   return {
