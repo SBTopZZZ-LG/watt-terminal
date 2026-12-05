@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { NO_CONTROL } from './agentControl';
 import { parseShellPayload } from './osc';
-import { acceptedNonces, INITIAL_TAB_STATE, isSessionEvent, pickTabTitle, reduceStatus, reduceTabEvent } from './tabState';
+import { acceptedNonces, INITIAL_TAB_STATE, isSessionEvent, pickTabTitle, reduceStatus, reduceTabEvent, terminalAgentLabel } from './tabState';
 import type { Status, WireEvent } from './types';
 
 const ORIGIN = { ...INITIAL_TAB_STATE };
@@ -28,6 +28,11 @@ function status(over: Partial<Status> = {}): Status {
 }
 
 describe('reduceTabEvent', () => {
+  it('starts with no signal', () => {
+    expect(ORIGIN.signal).toBeNull();
+    expect(INITIAL_TAB_STATE.signal).toBeNull();
+  });
+
   it('state moves the input model and keeps the other fields', () => {
     const next = reduceTabEvent(ORIGIN, { type: 'state', state: 'running', foreground: { kind: 'other', command: 'vim' } });
     expect(next.input.rust).toBe('running');
@@ -123,6 +128,21 @@ describe('pickTabTitle', () => {
   it('falls back to Terminal N when nothing is known', () => {
     expect(pickTabTitle({ ...base, xtermTitle: null })).toBe('Terminal 3');
     expect(pickTabTitle({ ...base, xtermTitle: null, cwd: { host: 'h', path: '/' } })).toBe('Terminal 3');
+  });
+});
+
+describe('terminalAgentLabel', () => {
+  it('names the terminal by ordinal and title', () => {
+    expect(terminalAgentLabel(2, 'zsh')).toBe('Terminal 2 · zsh');
+  });
+
+  it('does not repeat the fallback title', () => {
+    expect(terminalAgentLabel(2, 'Terminal 2')).toBe('Terminal 2');
+  });
+
+  it('names the first terminal the same way', () => {
+    expect(terminalAgentLabel(1, 'Terminal 1')).toBe('Terminal 1');
+    expect(terminalAgentLabel(1, 'zsh')).toBe('Terminal 1 · zsh');
   });
 });
 

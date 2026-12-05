@@ -170,24 +170,41 @@ describe('menuFor: chip and none', () => {
 
 describe('menuFor: terminal tab', () => {
   it('offers Make visible to agent, Restart, then Close, with a separator before Close', () => {
-    expect(summary(menuFor(ctx('tab', { tabCanClose: true }), false))).toEqual(['Make visible to agent', 'Restart', '---', 'Close']);
+    expect(summary(menuFor(ctx('tab', { tabCanClose: true, tabCanRestart: true }), false))).toEqual(['Make visible to agent', 'Restart', '---', 'Close']);
   });
 
   it('says Hide from agent for a terminal the chat can see', () => {
-    expect(summary(menuFor(ctx('tab', { tabVisible: true, tabCanClose: true }), false))).toEqual(['Hide from agent', 'Restart', '---', 'Close']);
+    expect(summary(menuFor(ctx('tab', { tabVisible: true, tabCanClose: true, tabCanRestart: true }), false))).toEqual(['Hide from agent', 'Restart', '---', 'Close']);
   });
 
   it('says Move to this chat for a terminal another chat owns', () => {
-    expect(summary(menuFor(ctx('tab', { tabOther: true, tabCanClose: true }), false))).toEqual(['Move to this chat', 'Restart', '---', 'Close']);
+    expect(summary(menuFor(ctx('tab', { tabOther: true, tabCanClose: true, tabCanRestart: true }), false))).toEqual(['Move to this chat', 'Restart', '---', 'Close']);
   });
 
-  it('disables Close for the last terminal, and leaves Restart and the assignment enabled', () => {
-    expect(summary(menuFor(ctx('tab', { tabCanClose: false }), false))).toEqual(['Make visible to agent', 'Restart', '---', 'Close (off)']);
+  it('enables Restart for an exited shell', () => {
+    const items = menuFor(ctx('tab', { tabCanClose: true, tabCanRestart: true }), false);
+    expect(items.find((i) => i.id === 'tab-restart')?.disabled).toBeUndefined();
+  });
+
+  it('disables Restart for a live shell, while the assignment stays enabled', () => {
+    expect(summary(menuFor(ctx('tab', { tabCanClose: true, tabCanRestart: false }), false))).toEqual(['Make visible to agent', 'Restart (off)', '---', 'Close']);
+  });
+
+  it('disables Close for the last terminal, and leaves the assignment enabled', () => {
+    expect(summary(menuFor(ctx('tab', { tabCanClose: false, tabCanRestart: true }), false))).toEqual(['Make visible to agent', 'Restart', '---', 'Close (off)']);
   });
 
   it('gives the item ids the handler reads', () => {
-    const ids = menuFor(ctx('tab', { tabCanClose: true }), false).map((i) => i.id);
+    const ids = menuFor(ctx('tab', { tabCanClose: true, tabCanRestart: true }), false).map((i) => i.id);
     expect(ids).toEqual(['tab-visibility', 'tab-restart', 'separator', 'tab-close']);
+  });
+
+  it('offers Dismiss signal only when the tab has a signal', () => {
+    expect(menuFor(ctx('tab', { tabCanClose: true, tabCanRestart: true }), false).some((i) => i.id === 'tab-signal')).toBe(false);
+    const items = menuFor(ctx('tab', { tabCanClose: true, tabCanRestart: true, tabHasSignal: true }), false);
+    expect(summary(items)).toEqual(['Make visible to agent', 'Restart', 'Dismiss signal', '---', 'Close']);
+    expect(items.find((i) => i.id === 'tab-signal')?.label).toBe('Dismiss signal');
+    expect(items.map((i) => i.id)).toEqual(['tab-visibility', 'tab-restart', 'tab-signal', 'separator', 'tab-close']);
   });
 });
 

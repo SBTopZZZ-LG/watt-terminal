@@ -1,4 +1,5 @@
-import type { KeyboardEvent, MouseEvent } from 'react';
+import { useEffect, useRef } from 'react';
+import type { KeyboardEvent, MouseEvent, WheelEvent } from 'react';
 import type { ChatBadges } from '../lib/chats';
 import { nextTabId } from '../lib/tabKeys';
 
@@ -46,6 +47,18 @@ function stateWords(b: ChatBadges): string[] {
  */
 export function ChatStrip({ chats, activeId, onSelect, onClose }: ChatStripProps) {
   const ids = chats.map((c) => c.id);
+  const scroller = useRef<HTMLDivElement>(null);
+
+  // The shown chat is kept in view when it changes: a new chat, a switch, a key move.
+  useEffect(() => {
+    scroller.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeId]);
+
+  const onWheel = (e: WheelEvent<HTMLDivElement>) => {
+    if (scroller.current !== null && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+      scroller.current.scrollLeft += e.deltaY;
+    }
+  };
 
   const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>, id: string) => {
     const next = nextTabId(ids, id, e.key);
@@ -58,7 +71,7 @@ export function ChatStrip({ chats, activeId, onSelect, onClose }: ChatStripProps
   };
 
   return (
-    <div className="chat-tabs" role="tablist" aria-label="Chats">
+    <div className="chat-tabs" role="tablist" aria-label="Chats" ref={scroller} onWheel={onWheel}>
       {chats.map((c) => {
         const selected = c.id === activeId;
         const words = stateWords(c.badges);

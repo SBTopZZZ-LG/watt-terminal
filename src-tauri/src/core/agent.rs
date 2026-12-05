@@ -23,6 +23,7 @@ use crate::core::chat::questions::{self, QuestionGate};
 use crate::core::chat::todo::Todo;
 use crate::core::external_tools::{ExternalApproval, ExternalToolHost};
 use crate::core::foreground::{self, Foreground, ForegroundKind};
+use crate::core::fs_tools::Place;
 use crate::core::keys::{KeyPlan, TypedLine};
 use crate::core::llm::TurnCancel;
 use crate::core::observer::OpenAgentRecord;
@@ -30,7 +31,7 @@ use crate::core::record::RecordSummary;
 use crate::core::session::{Session, USER_TEXT_CODE};
 use crate::core::skills::SkillLevel;
 use crate::core::skills::tool::{self as skill_tool, Checked};
-use crate::core::tools::{AgentTools, SessionFacts, TopLevel, integration_result};
+use crate::core::tools::{AgentTools, FileTarget, SessionFacts, TopLevel, integration_result};
 
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -642,6 +643,15 @@ impl<'a> AgentCtx<'a> {
         self.tools.terminal_ids()
     }
 
+    /// The file scope of one file tool call: the terminal its `terminal` argument names, or the default. A chat with
+    /// no terminal, or an unknown one, is an error, and nothing runs.
+    pub fn fs_target(&self, args: &Value) -> Result<FileTarget, String> {
+        if let Some(target) = self.tools.fs_target(args)? {
+            return Ok(target);
+        }
+        Ok(FileTarget { scope: None, top: self.tools.top_level(), terminal: self.tools.terminal_id() })
+    }
+
     /// The agent's own open commands at this moment (see `AgentTools::open_agent_records`). Read per model call.
     pub fn open_agent_records(&self) -> Vec<OpenAgentRecord> {
         self.tools.open_agent_records()
@@ -692,17 +702,33 @@ impl<'a> AgentCtx<'a> {
     /// Calls a write tool (`write_file`, `edit_file`; core/fs_tools). It always goes through the gate: approve-all runs it
     /// without a card, otherwise the user is asked, and the card shows `preview`. `preview` checks the write against the file
     /// as it is now; a refusal there is the tool error, and nobody is asked. `apply` checks it again and writes, after the
-    /// approval, so a file that changed while the card was open is checked again.
+    /// approval, so a file that changed while the card was open is checked again. Both run in the chosen terminal's scope.
+    /// A call whose scope does not resolve (no terminal, or an unknown one) is refused with no card.
     pub fn call_fs_write(
         &self,
         name: &str,
         args: &Value,
-        preview: impl FnOnce() -> Result<String, String>,
-        apply: impl FnOnce() -> Result<String, String>,
+        preview: impl FnOnce(Place<'_>) -> Result<String, String>,
+        apply: impl FnOnce(Place<'_>) -> Result<String, String>,
     ) -> Result<Value, String> {
         let call_id = new_call_id();
         self.emit(AgentEvent::ToolCall { call_id: call_id.clone(), name: name.to_string(), args: args.clone() });
-        let (decision, reason, result) = self.gate_fs_write(&call_id, name, args, preview, apply);
+        let target = match self.fs_target(args) {
+            Ok(target) => target,
+            Err(error) => {
+                let value = json!({"error": &error});
+                self.emit(AgentEvent::ToolResult {
+                    call_id,
+                    name: name.to_string(),
+                    ok: false,
+                    decision: "refused",
+                    reason: None,
+                    result: value,
+                });
+                return Err(error);
+            }
+        };
+        let (decision, reason, result) = self.gate_fs_write(&call_id, name, args, &target, preview, apply);
         let (ok, value) = match &result {
             Ok(v) => (true, v.clone()),
             Err(e) => (false, json!({"error": e})),
@@ -712,28 +738,28 @@ impl<'a> AgentCtx<'a> {
     }
 
     /// Applies the gate to one write call (see `call_fs_write`). The policy decides when approve-all is off; it asks for every
-    /// write (`Reason::FsWrite`).
+    /// write (`Reason::FsWrite`). The card and approve-all are the chosen terminal's (`target`), not the default's.
     fn gate_fs_write(
         &self,
         call_id: &str,
         name: &str,
         args: &Value,
-        preview: impl FnOnce() -> Result<String, String>,
-        apply: impl FnOnce() -> Result<String, String>,
+        target: &FileTarget,
+        preview: impl FnOnce(Place<'_>) -> Result<String, String>,
+        apply: impl FnOnce(Place<'_>) -> Result<String, String>,
     ) -> (&'static str, Option<&'static str>, Result<Value, String>) {
-        let top = self.tools.top_level();
-        let verdict = match self.approvals.auto_state_across(top.key, self.rules.follow_local_in_nested) {
+        let verdict = match self.approvals.auto_state_across(target.top.key, self.rules.follow_local_in_nested) {
             AutoState::On => Verdict::Auto(Reason::ApproveAll),
             AutoState::Suspended => Verdict::Ask(Reason::ApproveAllSuspended),
-            AutoState::Off => self.policy.decide(name, args, self.policy_nested(&top)),
+            AutoState::Off => self.policy.decide(name, args, self.policy_nested(&target.top)),
         };
         match verdict {
             Verdict::Auto(reason) => {
-                let result = apply().map(Value::String);
+                let result = apply(target.place()).map(Value::String);
                 (if result.is_ok() { "auto" } else { "refused" }, Some(reason.code()), result)
             }
             Verdict::Ask(reason) => {
-                let display = match preview() {
+                let display = match preview(target.place()) {
                     Ok(display) => display,
                     Err(refusal) => return ("refused", None, Err(refusal)),
                 };
@@ -744,9 +770,9 @@ impl<'a> AgentCtx<'a> {
                         text: display.clone(),
                         display: Some(display.clone()),
                         reason: Some(reason.code()),
-                        level: top.key,
-                        location: top.location.clone(),
-                        terminal: self.tools.terminal_id(),
+                        level: target.top.key,
+                        location: target.top.location.clone(),
+                        terminal: target.terminal.clone(),
                     })
                 });
                 if !approved {
@@ -754,7 +780,7 @@ impl<'a> AgentCtx<'a> {
                     return ("denied", Some(reason.code()), Err(err));
                 }
                 // The user approved, so the decision stays "manual" even if the write then refuses.
-                ("manual", Some(reason.code()), apply().map(Value::String))
+                ("manual", Some(reason.code()), apply(target.place()).map(Value::String))
             }
         }
     }
@@ -1379,9 +1405,10 @@ fn run_and_report(ctx: &AgentCtx<'_>, cmd: &str) {
 }
 
 /// The chat text for a `run_command` result that came back (not an error). Only a shell in the Running state is
-/// described as still running.
+/// described as still running. A note the tools attached (for example the shell-exited note) follows the outcome on
+/// its own line, as in the stored history (see chat/project `run_command_text`).
 fn outcome_text(cmd: &str, v: &Value) -> String {
-    match v["outcome"].as_str() {
+    let text = match v["outcome"].as_str() {
         Some("finished") => {
             let r = &v["record"];
             format!(
@@ -1407,6 +1434,10 @@ fn outcome_text(cmd: &str, v: &Value) -> String {
             "`{cmd}` did not run yet: the shell is waiting for the rest of a multi-line command (an unclosed quote or backslash). Cancel it with send_keys Ctrl-C (no id), or press Ctrl-C in the terminal, then ask again."
         ),
         _ => format!("I got an unexpected result for `{cmd}`."),
+    };
+    match v["note"].as_str() {
+        Some(note) if !note.is_empty() => format!("{text}\n{note}"),
+        _ => text,
     }
 }
 
@@ -1486,7 +1517,7 @@ mod tests {
     use crate::core::record::{Cwd, RecordSummary};
     use crate::core::session::IntegrateOutcome;
     use crate::core::settings::{ApprovalMode, ApprovalSettings};
-    use crate::core::tools::{CommandView, RunOutcome, ScreenView, SendKeysOutcome, SendTarget, TopLevel, WaitView};
+    use crate::core::tools::{CommandView, FileTarget, RunOutcome, ScreenView, SendKeysOutcome, SendTarget, TopLevel, WaitView};
 
     /// Records every tool call the agent manages to reach. Nothing here touches a shell.
     #[derive(Default)]
@@ -1518,6 +1549,9 @@ mod tests {
         user_writes: Mutex<u64>,
         /// Every `send_keys` that reached the tools.
         keys_reached: Mutex<Vec<KeysCall>>,
+        /// What `fs_target` resolves a file call's `terminal` argument to. None: the default fallback, like a
+        /// single session (no per-call scope).
+        fs_target: Mutex<Option<Result<FileTarget, String>>>,
     }
 
     impl Recorder {
@@ -1596,6 +1630,9 @@ mod tests {
         }
         fn top_level(&self) -> TopLevel {
             self.top.lock().unwrap().clone()
+        }
+        fn fs_target(&self, _args: &Value) -> Result<Option<FileTarget>, String> {
+            self.fs_target.lock().unwrap().clone().transpose()
         }
         fn integration_precheck(&self) -> Result<String, String> {
             self.integration_refusal.clone().map_or(Ok("ssh h".to_string()), Err)
@@ -2437,6 +2474,15 @@ mod tests {
         let cancelled = text(json!({"outcome": "not_run", "reason": "cancelled"}));
         assert!(cancelled.contains("you cancelled it") && cancelled.contains("keeps running"), "{cancelled}");
         assert!(!cancelled.contains("waiting for the rest"), "{cancelled}");
+        // A finished result that carries the shell-exited note keeps the base line and appends the note on its own
+        // line (see chat/project `run_command_text`). An empty note adds nothing.
+        let exited = text(json!({"outcome": "finished", "record": {"exit_code": null, "output": ""}, "note": "The shell exited while this command ran."}));
+        assert!(exited.contains("Ran `sleep 30`: exit code unknown. Output: (none)."), "{exited}");
+        assert!(exited.ends_with("\nThe shell exited while this command ran."), "{exited}");
+        let bare = text(json!({"outcome": "finished", "record": {"exit_code": 0, "output": "hi"}}));
+        assert_eq!(bare, "Ran `sleep 30`: exit code 0. Output: \"hi\".", "{bare}");
+        let empty_note = text(json!({"outcome": "finished", "record": {"exit_code": 0, "output": "hi"}, "note": ""}));
+        assert_eq!(empty_note, bare, "{empty_note}");
     }
 
     /// The context reads the hint from its tools each time it is asked: the agent loop asks once per model call.
@@ -3219,8 +3265,8 @@ mod tests {
             .call_fs_write(
                 "write_file",
                 &args,
-                || Ok("a.txt (new file, 1 lines)\nx".to_string()),
-                || {
+                |_| Ok("a.txt (new file, 1 lines)\nx".to_string()),
+                |_| {
                     applied.set(true);
                     Ok("wrote a.txt".to_string())
                 },
@@ -3248,8 +3294,8 @@ mod tests {
             .call_fs_write(
                 "edit_file",
                 &args,
-                || Err("old_string not found (edit #1). Nothing was written.".to_string()),
-                || panic!("a refused write is never applied"),
+                |_| Err("old_string not found (edit #1). Nothing was written.".to_string()),
+                |_| panic!("a refused write is never applied"),
             )
             .expect_err("refused");
         assert!(err.starts_with("old_string not found"), "{err}");
@@ -3267,11 +3313,66 @@ mod tests {
         let ctx = AgentCtx::new(&tools, &gate, &emit);
         let args = json!({"path": "a.txt", "content": "x"});
         let done = ctx
-            .call_fs_write("write_file", &args, || panic!("approve-all shows no card"), || Ok("wrote a.txt".to_string()))
+            .call_fs_write("write_file", &args, |_| panic!("approve-all shows no card"), |_| Ok("wrote a.txt".to_string()))
             .expect("approve-all runs it");
         assert_eq!(done, json!("wrote a.txt"));
         assert_eq!(reasons(&log), [("write_file".to_string(), "auto", Some("approve_all"))]);
         assert!(cards(&log).is_empty());
+    }
+
+    #[test]
+    fn the_write_card_is_for_the_chosen_terminal() {
+        let tools = Recorder::default();
+        *tools.fs_target.lock().unwrap() = Some(Ok(FileTarget {
+            scope: None,
+            top: TopLevel { key: 7, location: Some("ssh h".to_string()), ..TopLevel::default() },
+            terminal: Some("t2".to_string()),
+        }));
+        let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
+        let log = Mutex::new(Vec::new());
+        let emit = answering(&gate, &log, true);
+        let ctx = AgentCtx::new(&tools, &gate, &emit);
+        let args = json!({"path": "a.txt", "content": "x", "terminal": "t2"});
+        assert!(ctx.call_fs_write("write_file", &args, |_| Ok("preview".to_string()), |_| Ok("wrote a.txt".to_string())).is_ok());
+        let card = log.lock().unwrap().iter().find_map(|ev| match ev {
+            AgentEvent::ApprovalRequest { level, location, terminal, .. } => Some((*level, location.clone(), terminal.clone())),
+            _ => None,
+        });
+        assert_eq!(card, Some((7, Some("ssh h".to_string()), Some("t2".to_string()))));
+        assert_eq!(decisions(&log), [named("write_file", "manual", true)]);
+    }
+
+    #[test]
+    fn a_write_whose_scope_does_not_resolve_is_refused_with_no_card() {
+        let tools = Recorder::default();
+        *tools.fs_target.lock().unwrap() = Some(Err("no terminal 't9' in this chat; call list_terminals".to_string()));
+        let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
+        let log = Mutex::new(Vec::new());
+        let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
+        let ctx = AgentCtx::new(&tools, &gate, &emit);
+        let args = json!({"path": "a.txt", "content": "x", "terminal": "t9"});
+        let previewed = std::cell::Cell::new(false);
+        let applied = std::cell::Cell::new(false);
+        let err = ctx
+            .call_fs_write(
+                "write_file",
+                &args,
+                |_| {
+                    previewed.set(true);
+                    Ok("preview".to_string())
+                },
+                |_| {
+                    applied.set(true);
+                    Ok("wrote a.txt".to_string())
+                },
+            )
+            .expect_err("unknown terminal");
+        assert_eq!(err, "no terminal 't9' in this chat; call list_terminals");
+        assert!(!previewed.get() && !applied.get(), "nothing is previewed or written");
+        assert!(cards(&log).is_empty(), "a routing refusal shows no card");
+        let calls = log.lock().unwrap().iter().filter(|ev| matches!(ev, AgentEvent::ToolCall { .. })).count();
+        assert_eq!(calls, 1, "the call is still reported");
+        assert_eq!(decisions(&log), [named("write_file", "refused", false)]);
     }
 
     #[test]

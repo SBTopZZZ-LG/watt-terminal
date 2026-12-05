@@ -1,6 +1,6 @@
 //! The file tools. The read-only ones (`read_file`, `list_dir`, `glob`, `grep`) let the model read this machine's files without
-//! going through run_command. Like `skill`, they are ungated: nothing runs and nothing changes. They read only inside the
-//! session's project folder (`scope.rs`), never the sensitive paths, and only while the local shell is on top.
+//! going through run_command. Like `skill`, they are ungated: nothing runs and nothing changes. Each call reads only inside the
+//! chosen terminal's project folder (`scope.rs`), never the sensitive paths, and only while that terminal's local shell is on top.
 //!
 //! The write tools (`write_file`, `edit_file`, `write.rs`) change files on this machine. Each call goes through the approval
 //! gate (core/agent), which shows `preview_write` on its card and runs `run_write` on approval. They never write .git,

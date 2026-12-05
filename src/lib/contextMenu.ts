@@ -32,6 +32,7 @@ export type MenuItemId =
   | 'copy-chip'
   | 'tab-visibility'
   | 'tab-restart'
+  | 'tab-signal'
   | 'tab-close'
   | 'open-layout-inspector';
 
@@ -74,6 +75,10 @@ export interface MenuContext {
   tabOther: boolean;
   /** Tab: the terminal can be closed (the last one cannot). */
   tabCanClose: boolean;
+  /** Tab: the shell has exited, so Restart can run. A live shell's Restart is disabled. */
+  tabCanRestart: boolean;
+  /** Tab: the terminal has a signal (attention, error, idle), so Dismiss signal is offered. */
+  tabHasSignal: boolean;
 }
 
 /** A context with every flag off: the region alone decides, and each test sets what it needs. */
@@ -93,6 +98,8 @@ export function emptyContext(region: MenuRegion): MenuContext {
     tabVisible: false,
     tabOther: false,
     tabCanClose: false,
+    tabCanRestart: false,
+    tabHasSignal: false,
   };
 }
 
@@ -135,8 +142,8 @@ function joinGroups(groups: (MenuItem | false)[][]): MenuItem[] {
  * all, Find in terminal; then Clear terminal (only at the prompt, with the agent idle, off the alternate screen) and Scroll
  * to bottom. Field: Cut and Paste when it is writable, Copy and Cut without a selection are disabled, then Select all.
  * Chat: Copy (selection), Copy message, Select all, Find in chat; then the code, tool and link items where they apply.
- * Chip: Copy value. Tab: the assignment (Make visible / Move to this chat / Hide from agent), Restart, then Close (disabled for
- * the last terminal). None: no items.
+ * Chip: Copy value. Tab: the assignment (Make visible / Move to this chat / Hide from agent), Restart (only for an
+ * exited shell), then Close (disabled for the last terminal). None: no items.
  */
 export function menuFor(ctx: MenuContext, mac: boolean = IS_MAC): MenuItem[] {
   switch (ctx.region) {
@@ -144,7 +151,8 @@ export function menuFor(ctx: MenuContext, mac: boolean = IS_MAC): MenuItem[] {
       return joinGroups([
         [
           item('tab-visibility', ctx.tabVisible ? 'Hide from agent' : ctx.tabOther ? 'Move to this chat' : 'Make visible to agent', { mac }),
-          item('tab-restart', 'Restart', { mac }),
+          item('tab-restart', 'Restart', { disabled: !ctx.tabCanRestart, mac }),
+          ctx.tabHasSignal && item('tab-signal', 'Dismiss signal', { mac }),
         ],
         [item('tab-close', 'Close', { disabled: !ctx.tabCanClose, mac })],
       ]);

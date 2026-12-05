@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 import type { KeyboardEvent, MouseEvent, WheelEvent } from 'react';
 import { borderActive } from '../lib/agentControl';
 import { effectiveState } from '../lib/inputState';
+import { signalWords } from '../lib/tabSignal';
 import { nextTabId } from '../lib/tabKeys';
 import { tabs } from '../lib/tabManager';
 import type { TabController } from '../lib/tab';
@@ -54,6 +55,10 @@ function TabButton({ tab, selected, canClose, chatId, chatOrder, onKeyDown }: Ta
   const otherName = s.owner !== null && !visible && chatOrder.includes(s.owner) ? chatLabel(chatOrder, s.owner) : null;
   // The agent holds this terminal's shell (its turn runs a command here, or it is about to): the tab pulses.
   const controlling = borderActive(s.agentControl);
+  const signal = s.signal;
+  const signalCls = signal === null ? null : `term-tab-signal is-${signal.kind}${signal.kind === 'attention' && signal.muted ? ' is-muted' : ''}`;
+  const baseTitle = visible ? `${label} (visible to the agent)` : label;
+  const title = signal === null ? baseTitle : `${baseTitle} · ${signalWords(signal)}`;
   const cls = ['term-tab', selected ? 'is-active' : '', ended ? 'is-ended' : ''].filter((c) => c !== '').join(' ');
   return (
     <div className="term-tab-cell">
@@ -64,9 +69,12 @@ function TabButton({ tab, selected, canClose, chatId, chatOrder, onKeyDown }: Ta
         tabIndex={selected ? 0 : -1}
         data-tab-id={tab.id}
         className={cls}
-        title={visible ? `${label} (visible to the agent)` : label}
+        title={title}
+        {...(signal === null ? {} : { 'aria-label': `${baseTitle}, ${signalWords(signal)}` })}
         onMouseDown={keepFocus}
         onClick={() => {
+          // A click acknowledges the tab's signal (attention mutes; error and idle clear). Arrow keys never do.
+          tabs.acknowledgeSignal(tab.id);
           tabs.setActive(tab.id);
           tab.focus();
         }}
@@ -76,6 +84,7 @@ function TabButton({ tab, selected, canClose, chatId, chatOrder, onKeyDown }: Ta
         {otherName !== null && <span className="term-tab-dot is-other" aria-hidden="true" title={`Visible to ${otherName}`} />}
         {controlling && <span className="term-tab-control" aria-hidden="true" />}
         <span className="term-tab-label">{label}</span>
+        {signalCls !== null && <span className={signalCls} aria-hidden="true" />}
         {ended && <span className="term-tab-ended">ended</span>}
       </button>
       {canClose && (

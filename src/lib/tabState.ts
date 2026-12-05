@@ -6,6 +6,7 @@ import type { AgentControl } from './agentControl';
 import { nestedLevels } from './integrate';
 import { inputReducer, INITIAL_INPUT } from './inputState';
 import type { InputModel } from './inputState';
+import type { TabSignal } from './tabSignal';
 import type { Cwd, Foreground, IntegrationStatus, LevelInfo, ObserverStatus, SessionEvent, Status, WireEvent } from './types';
 
 export interface TabState {
@@ -21,6 +22,8 @@ export interface TabState {
   restarting: boolean;
   /** The chat the terminal belongs to (list_tabs), or null when no chat sees it. */
   owner: string | null;
+  /** Per-terminal signal: attention, error or idle, with the chat it is for. Null when the tab shows none. */
+  signal: TabSignal | null;
 }
 
 export const INITIAL_TAB_STATE: TabState = {
@@ -33,6 +36,7 @@ export const INITIAL_TAB_STATE: TabState = {
   title: null,
   restarting: false,
   owner: null,
+  signal: null,
 };
 
 /** Whether a wire event is one of the terminal's own (the tab channel) rather than an agent event (the chat channel). */
@@ -117,6 +121,15 @@ function cwdBasename(path: string | undefined): string {
   const trimmed = path.replace(/[\\/]+$/, '');
   const parts = trimmed.split(/[\\/]/);
   return parts[parts.length - 1] ?? '';
+}
+
+/**
+ * The terminal an approval card names: its ordinal base ("Terminal N"), with the strip title after it when the title
+ * is not the base itself (two tabs titled `zsh` read "Terminal 1 · zsh" and "Terminal 2 · zsh").
+ */
+export function terminalAgentLabel(ordinal: number, label: string): string {
+  const base = `Terminal ${ordinal}`;
+  return label === base ? base : `${base} · ${label}`;
 }
 
 /**

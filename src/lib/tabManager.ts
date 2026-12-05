@@ -7,7 +7,9 @@ import { api, CHAT_ID, errorText, SESSION_ID } from './api';
 import { TabController } from './tab';
 import type { TabDeps } from './tab';
 import { allocTabId, neighbourAfterClose, tabLimitReached } from './tabStrip';
-import { pickTabTitle } from './tabState';
+import { pickTabTitle, terminalAgentLabel } from './tabState';
+import { acknowledge, clearAttention, clearChat } from './tabSignal';
+import type { TabSignal } from './tabSignal';
 import { clampFontSize, defaultSizeStorage, FONT_SIZE_DEFAULT, saveFontSize, stepFontSize } from './zoom';
 import type { SessionEvent, Status, TabInfo, WireEvent } from './types';
 
@@ -82,6 +84,15 @@ export class TabManager {
     return pickTabTitle({ xtermTitle: s.title, foreground: s.input.foreground, cwd: s.cwd, index: this.ordinal(id) });
   }
 
+  /** The terminal an approval card names ("Terminal N · title", or the base when the title is the base). Null for an unknown id. */
+  agentLabel(id: string): string | null {
+    const label = this.label(id);
+    if (label === null) {
+      return null;
+    }
+    return terminalAgentLabel(this.ordinal(id), label);
+  }
+
   /** The tab the UI shows. Null before any tab exists. */
   get active(): TabController | null {
     return this.activeId === null ? null : (this.tabs.get(this.activeId) ?? null);
@@ -96,6 +107,47 @@ export class TabManager {
     }
     this.activeId = id;
     this.notifyStore();
+  }
+
+  /** Sets a tab's signal. Null clears it. */
+  setSignal(id: string, signal: TabSignal | null): void {
+    this.tabs.get(id)?.setSignal(signal);
+  }
+
+  /** A tab click (never an arrow key or setActive): attention mutes, error and idle clear. */
+  acknowledgeSignal(id: string): void {
+    const tab = this.tabs.get(id);
+    if (tab === undefined) {
+      return;
+    }
+    tab.setSignal(acknowledge(tab.getSnapshot().signal));
+  }
+
+  /** The menu's explicit clear: any signal goes, even an attention. */
+  dismissSignal(id: string): void {
+    this.tabs.get(id)?.setSignal(null);
+  }
+
+  /** Clears every signal of the chat (a send, a new conversation, a close). */
+  clearSignalsForChat(chat: string): void {
+    for (const tab of this.tabs.values()) {
+      const cur = tab.getSnapshot().signal;
+      const next = clearChat(cur, chat);
+      if (next !== cur) {
+        tab.setSignal(next);
+      }
+    }
+  }
+
+  /** Clears attention for the chat (every tab), for the call when given. Error and idle survive. */
+  clearAttention(chat: string, callId?: string): void {
+    for (const tab of this.tabs.values()) {
+      const cur = tab.getSnapshot().signal;
+      const next = clearAttention(cur, chat, callId);
+      if (next !== cur) {
+        tab.setSignal(next);
+      }
+    }
   }
 
   /** Called when the tab list or the active tab changes. For useSyncExternalStore. */
@@ -413,8 +465,19 @@ export class TabManager {
 
   private applyOwners(infos: readonly TabInfo[]): void {
     for (const info of infos) {
-      this.tabs.get(info.id)?.setOwner(info.owner);
+      const tab = this.tabs.get(info.id);
+      if (tab === undefined) {
+        continue;
+      }
+      // An owner change clears the tab's signal: it is for another chat now (or none).
+      if (tab.getSnapshot().owner !== info.owner) {
+        tab.setSignal(null);
+      }
+      tab.setOwner(info.owner);
     }
+    // One notify for the whole refresh (assign/move/refresh): the owners live in the tab controllers, so without this
+    // the App store never sees them change and the empty-chat hint would go stale.
+    this.notifyStore();
   }
 
   /**

@@ -65,6 +65,8 @@ interface Props {
   onLoadOlder?: () => void;
   /** With onNewChat, the header shows a New chat button (an icon) beside History. It is never blocked: another chat is made beside this one. */
   onNewChat?: () => void;
+  /** Whether any terminal is visible to the shown chat. False adds a hint to the empty state. Defaults to true. */
+  hasTerminal?: boolean;
 }
 
 /** The agent conversation, docked above the input bar. Collapsible, scrollable, and capped by CSS. */
@@ -89,6 +91,7 @@ export function Transcript({
   hasOlder = false,
   onLoadOlder,
   onNewChat,
+  hasTerminal = true,
 }: Props) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
@@ -311,7 +314,17 @@ export function Transcript({
       {bodyShown && banner}
       {bodyShown && (
         <div className="transcript-body" ref={bodyRef} tabIndex={-1} onScroll={onScroll} onWheel={onWheel}>
-          {items.length === 0 && <div className="empty">Ask the agent something, for example "what was the last command".</div>}
+          {items.length === 0 && (
+            <div className="empty">
+              Ask the agent something, for example "what was the last command".
+              {hasTerminal === false && (
+                <div className="empty-hint">
+                  No terminal is visible to this chat. Right-click a terminal tab and choose &quot;Make visible to agent&quot; or &quot;Move to this chat&quot;, or open
+                  one with +.
+                </div>
+              )}
+            </div>
+          )}
           <ThinkingModeContext.Provider value={thinkingMode}>{renderEntries(entries, onApprove, onAnswerQuestions)}</ThinkingModeContext.Provider>
           {/* Last in the body, so the follow-scroll keeps it in view. Only while a turn is in flight. */}
           {busy && (

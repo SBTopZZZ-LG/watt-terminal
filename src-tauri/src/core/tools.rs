@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::core::foreground::{self, Foreground, ForegroundKind};
+use crate::core::fs_tools::{Place, Scope};
 use crate::core::keys::KeyPlan;
 use crate::core::llm::TurnCancel;
 use crate::core::observer::{
@@ -139,6 +140,28 @@ impl TopLevel {
     /// True when the top shell is a nested level, not the local machine's shell.
     pub fn is_nested(&self) -> bool {
         self.location.is_some()
+    }
+}
+
+/// The scope one file tool call resolves to: the terminal named by its optional `terminal` argument (the chat's first
+/// terminal when unnamed), read live at call time. `terminal` is the tag the approval card and control events carry
+/// (Some only with two or more terminals); it is not the id the model named.
+#[derive(Debug, Clone)]
+pub struct FileTarget {
+    pub scope: Option<Scope>,
+    pub top: TopLevel,
+    pub terminal: Option<String>,
+}
+
+impl FileTarget {
+    pub fn place(&self) -> Place<'_> {
+        if self.top.is_nested() {
+            return Place::Remote { host: self.top.host.clone().unwrap_or_else(|| "another machine".to_string()) };
+        }
+        match &self.scope {
+            Some(scope) => Place::Local(scope),
+            None => Place::Unknown,
+        }
     }
 }
 
@@ -395,6 +418,11 @@ pub trait AgentTools {
     /// The ids of the terminals of the chat, the default first. Empty for a single session.
     fn terminal_ids(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// The file scope of one file tool call, from its `terminal` argument. None: the single session has no per-call
+    /// scope to resolve, so the caller falls back to the session's own view.
+    fn fs_target(&self, _args: &Value) -> Result<Option<FileTarget>, String> {
+        Ok(None)
     }
 
     /// Calls a tool by schema name. Optional arguments take their defaults. Does not ask for approval. `expected_level` is

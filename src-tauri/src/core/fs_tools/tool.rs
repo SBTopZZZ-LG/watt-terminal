@@ -1,5 +1,6 @@
-//! The file tools as the model sees them: the JSON schemas, the argument checks, and the dispatch to a backend. The agent loop
-//! decides the place (this machine, a nested shell, or unknown) and passes it in. This module only refuses or runs. The
+//! The file tools as the model sees them: the JSON schemas, the argument checks, and the dispatch to a backend. Each call
+//! names a terminal; the agent resolves it per call to a place (that terminal's scope, a nested shell, or unknown) and passes
+//! it in. This module only refuses or runs. The
 //! write tools (`write_file`, `edit_file`) are not run here: the gate asks first (core/agent), and only `preview_write` and
 //! `run_write` touch them.
 
@@ -54,22 +55,30 @@ pub fn is_write(name: &str) -> bool {
     WRITE_TOOL_NAMES.contains(&name)
 }
 
-/// The schemas of the file tools.
+/// The `terminal` argument every file schema takes: the terminal whose project folder the call reads or writes.
+fn fs_terminal_arg() -> Value {
+    json!({"type": "string", "description": "Terminal id from list_terminals. The file tools use this terminal's project folder on this machine. Default: the chat's first terminal."})
+}
+
+/// The schemas of the file tools. Each takes an optional `terminal`: the call reads or writes the project folder of that
+/// terminal (the chat's first when unnamed), and relative paths resolve against that terminal's current folder.
 pub fn schemas() -> Vec<ToolSchema> {
     vec![
         ToolSchema {
             name: WRITE_FILE,
             description: "Create or overwrite a whole text file on this machine (UTF-8). Use this instead of heredocs, printf or \
                 tee through run_command. Each call needs the user's approval; the card shows what will change. It works only \
-                inside the project folder and never writes .git, .env, key or secret files, or Watt's own settings. The parent \
+                inside the project folder of the terminal named by `terminal` (default: the chat's first terminal) and never \
+                writes .git, .env, key or secret files, or Watt's own settings. The parent \
                 folder must exist unless create_dirs is true. Up to 2 MiB per call. For a small change to an existing file, \
                 use edit_file instead.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "The file: relative to the project folder, or absolute inside it."},
+                    "path": {"type": "string", "description": "The file: relative to that terminal's current folder, or absolute inside its project folder."},
                     "content": {"type": "string", "description": "The whole new content of the file, exactly as it should be saved."},
-                    "create_dirs": {"type": "boolean", "description": "Create the missing folders of the path. Default false."}
+                    "create_dirs": {"type": "boolean", "description": "Create the missing folders of the path. Default false."},
+                    "terminal": fs_terminal_arg()
                 },
                 "required": ["path", "content"]
             }),
@@ -80,11 +89,13 @@ pub fn schemas() -> Vec<ToolSchema> {
                 other edits through run_command. Each call needs the user's approval; the card shows the change. `edits` run in \
                 order and all succeed or none does: old_string must match the file exactly (including indentation), once, unless \
                 replace_all is true. Put several edits in one call. Line endings and a BOM are kept. It works only inside the \
-                project folder and never on .git, .env, key or secret files, or Watt's own settings.",
+                project folder of the terminal named by `terminal` (default: the chat's first terminal) and never on .git, .env, \
+                key or secret files, or Watt's own settings.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "The file: relative to the project folder, or absolute inside it."},
+                    "path": {"type": "string", "description": "The file: relative to that terminal's current folder, or absolute inside its project folder."},
+                    "terminal": fs_terminal_arg(),
                     "edits": {
                         "type": "array",
                         "description": "The replacements, applied in order. Each edit sees the result of the ones before it.",
@@ -105,15 +116,17 @@ pub fn schemas() -> Vec<ToolSchema> {
         ToolSchema {
             name: READ_FILE,
             description: "Read a text file on this machine, with line numbers. Use this instead of cat through run_command. \
-                It reads only inside the project folder and never reads secrets: private keys, .env files, SSH, GnuPG and AWS \
+                It reads only inside the project folder of the terminal named by `terminal` (default: the chat's first terminal) \
+                and never reads secrets: private keys, .env files, SSH, GnuPG and AWS \
                 folders, or Watt's own settings. It shows up to 2000 lines and 256 KiB per call; when it stops early, the text \
                 says which offset to pass next. Binary files and files over 10 MiB are refused.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "The file: relative to the project folder, or absolute inside it."},
+                    "path": {"type": "string", "description": "The file: relative to that terminal's current folder, or absolute inside its project folder."},
                     "offset": {"type": "integer", "description": "The first line to show, 1-based. Default 1."},
-                    "limit": {"type": "integer", "description": "The most lines to show. Default 2000."}
+                    "limit": {"type": "integer", "description": "The most lines to show. Default 2000."},
+                    "terminal": fs_terminal_arg()
                 },
                 "required": ["path"]
             }),
@@ -121,42 +134,48 @@ pub fn schemas() -> Vec<ToolSchema> {
         ToolSchema {
             name: LIST_DIR,
             description: "List a folder on this machine: its entries, sorted, with the size of each file. Use this instead of ls \
-                through run_command. Links are listed, not followed. .git and the secret paths are left out. Up to 500 entries.",
+                through run_command. It lists the project folder of the terminal named by `terminal` (default: the chat's first \
+                terminal). Links are listed, not followed. .git and the secret paths are left out. Up to 500 entries.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "The folder: relative to the project folder, or absolute inside it. Default the project folder."},
-                    "depth": {"type": "integer", "description": "How many levels to list, 1 to 3. Default 1 (the folder's own entries)."}
+                    "path": {"type": "string", "description": "The folder: relative to that terminal's current folder, or absolute inside its project folder. Default that terminal's project folder."},
+                    "depth": {"type": "integer", "description": "How many levels to list, 1 to 3. Default 1 (the folder's own entries)."},
+                    "terminal": fs_terminal_arg()
                 }
             }),
         },
         ToolSchema {
             name: GLOB,
-            description: "Find files by name on this machine. Works like rg --glob: `*.rs` matches at any depth, `src/*.rs` only \
+            description: "Find files by name on this machine, in the project folder of the terminal named by `terminal` (default: \
+                the chat's first terminal). Works like rg --glob: `*.rs` matches at any depth, `src/*.rs` only \
                 directly in src. Respects .gitignore. Returns paths relative to the searched folder, up to 500. Use this instead \
                 of find through run_command.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "The glob, such as *.md or src/**/*.ts."},
-                    "path": {"type": "string", "description": "The folder to search. Default the project folder."}
+                    "path": {"type": "string", "description": "The folder to search. Default that terminal's project folder."},
+                    "terminal": fs_terminal_arg()
                 },
                 "required": ["pattern"]
             }),
         },
         ToolSchema {
             name: GREP,
-            description: "Search file contents on this machine with a regular expression (Rust regex syntax). Use this instead of \
+            description: "Search file contents on this machine with a regular expression (Rust regex syntax), in the project folder \
+                of the terminal named by `terminal` (default: the chat's first terminal). Use this instead of \
                 grep or rg through run_command. Respects .gitignore; skips binary files, .git and the secret paths. Each result is \
                 file:line:text, with the text cut at 300 characters.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "The regular expression to find."},
-                    "path": {"type": "string", "description": "A folder or a file to search. Default the project folder."},
+                    "path": {"type": "string", "description": "A folder or a file to search. Default that terminal's project folder."},
                     "glob": {"type": "string", "description": "Only search files whose name matches, such as *.rs."},
                     "case_insensitive": {"type": "boolean", "description": "Match regardless of letter case. Default false."},
-                    "max_results": {"type": "integer", "description": "The most matching lines to return, 1 to 500. Default 200."}
+                    "max_results": {"type": "integer", "description": "The most matching lines to return, 1 to 500. Default 200."},
+                    "terminal": fs_terminal_arg()
                 },
                 "required": ["pattern"]
             }),
@@ -375,6 +394,20 @@ mod tests {
         }
         assert!(is_write("write_file") && is_write("edit_file") && !is_write("read_file"));
         assert!(!is_tool("skill") && !is_tool("run_command") && !is_tool("send_keys"));
+    }
+
+    #[test]
+    fn every_schema_names_the_terminal_whose_folder_it_reads() {
+        for schema in schemas() {
+            let terminal = &schema.parameters["properties"]["terminal"];
+            assert_eq!(terminal["type"], "string", "{}", schema.name);
+            assert!(terminal["description"].as_str().is_some_and(|d| d.contains("Terminal id from list_terminals")), "{}", schema.name);
+            assert!(
+                schema.description.contains("terminal"),
+                "{} does not say which terminal's folder it reads",
+                schema.name
+            );
+        }
     }
 
     #[test]

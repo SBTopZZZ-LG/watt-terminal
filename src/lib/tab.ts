@@ -24,6 +24,7 @@ import { parseShellPayload } from './osc';
 import { terminalFontFamily } from './platform';
 import { StripeLayer } from './stripeLayer';
 import { acceptedNonces, INITIAL_TAB_STATE, isSessionEvent, reduceStatus, reduceTabEvent } from './tabState';
+import type { TabSignal } from './tabSignal';
 import type { TabState } from './tabState';
 import type { InputState, SessionEvent, StartResult, Status, WireEvent } from './types';
 import { defaultSizeStorage, FONT_SIZE_DEFAULT, loadFontSize } from './zoom';
@@ -271,6 +272,7 @@ export class TabController {
   resetForNewSession(): void {
     this.epoch += 1;
     this.coalescer.discard();
+    this.patch({ signal: null });
     this.term.write('', () => {
       this.term.reset();
       this.marks.reset();
@@ -318,6 +320,11 @@ export class TabController {
   /** The chat that owns this terminal, as list_tabs last said. Set by TabManager.refresh. */
   setOwner(owner: string | null): void {
     this.patch({ owner });
+  }
+
+  /** The tab's signal (attention, error, idle). Set by the App's event routing; cleared on restart and owner change. */
+  setSignal(signal: TabSignal | null): void {
+    this.patch({ signal });
   }
 
   /**

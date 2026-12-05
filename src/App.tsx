@@ -23,7 +23,8 @@ import type { Incoming } from './lib/tabManager';
 import { ActiveTabContext } from './lib/activeTab';
 import { ActiveChatContext } from './lib/activeChat';
 import { isSessionEvent } from './lib/tabState';
-import { isOwnedByChat } from './lib/tabStrip';
+import { raiseAttention, raiseError, raiseIdle } from './lib/tabSignal';
+import { isOwnedByChat, tabCloseRefusal, tabCreateRefusal } from './lib/tabStrip';
 import { nextTabId } from './lib/tabKeys';
 import type { TabController } from './lib/tab';
 import type { TabState } from './lib/tabState';
@@ -249,6 +250,9 @@ export default function App() {
   const [newTabsVisible, setNewTabsVisible] = useState(false);
   const windowFocused = useRef(true);
   const attentionKey = useRef<string | null>(null);
+  // The last terminal each chat acted on (approval_request and agent_control true set it): the tab a signal lands on
+  // when the event names none. Never set on agent_control false. Lost on a reload, cleared with the chat's signals.
+  const lastTerminal = useRef(new Map<string, string>());
   // The UI state file, read at startup. Nothing is written to it until that read has been reconciled (see uiReady).
   const uiLoaded = useRef<Promise<UiState | null> | null>(null);
   const uiReady = useRef(false);
@@ -588,12 +592,107 @@ export default function App() {
       }
     };
 
+    // The terminal a chat's signal lands on: the event's own when it exists and the chat owns it (or none does),
+    // else the chat's last terminal when it still owns it (stale entries are deleted), else its first owned tab.
+    const resolveTarget = (chat: string, explicitId?: string): TabController | null => {
+      if (explicitId !== undefined) {
+        const named = tabs.get(explicitId);
+        if (named !== undefined) {
+          const owner = named.getSnapshot().owner;
+          if (owner === chat || owner === null) {
+            return named;
+          }
+        }
+      }
+      const lastId = lastTerminal.current.get(chat);
+      if (lastId !== undefined) {
+        const last = tabs.get(lastId);
+        if (last !== undefined && last.getSnapshot().owner === chat) {
+          return last;
+        }
+        lastTerminal.current.delete(chat);
+      }
+      return tabs.list().find((t) => isOwnedByChat(t.getSnapshot().owner, chat)) ?? null;
+    };
+
+    // Marks a tab for a chat's event, before the transcript takes it. Red is a failed tool call only (denied never
+    // is); Incoming errors and shell exits never raise it. Attention is cleared by call id across every tab.
+    const noteSignal = (ev: WireEvent, chat: string, wasBusy: boolean) => {
+      if (isSessionEvent(ev)) {
+        return;
+      }
+      switch (ev.type) {
+        case 'approval_request': {
+          if (ev.terminal !== undefined) {
+            lastTerminal.current.set(chat, ev.terminal);
+          }
+          const target = resolveTarget(chat, ev.terminal);
+          if (target !== null) {
+            tabs.setSignal(target.id, raiseAttention(target.getSnapshot().signal, chat, ev.call_id));
+          }
+          return;
+        }
+        case 'question_request': {
+          const target = resolveTarget(chat);
+          if (target !== null) {
+            tabs.setSignal(target.id, raiseAttention(target.getSnapshot().signal, chat, ev.call_id));
+          }
+          return;
+        }
+        case 'integration_request': {
+          if (ev.phase === 'asking') {
+            const target = resolveTarget(chat);
+            if (target !== null) {
+              tabs.setSignal(target.id, raiseAttention(target.getSnapshot().signal, chat, ev.call_id));
+            }
+          } else {
+            tabs.clearAttention(chat, ev.call_id);
+          }
+          return;
+        }
+        case 'tool_result': {
+          tabs.clearAttention(chat, ev.call_id);
+          if (ev.ok === false && ev.decision !== 'denied') {
+            const target = resolveTarget(chat);
+            if (target !== null) {
+              tabs.setSignal(target.id, raiseError(target.getSnapshot().signal, chat));
+            }
+          }
+          return;
+        }
+        case 'done': {
+          // The turn ended: any attention for the chat goes, on every tab. Error and idle survive.
+          tabs.clearAttention(chat);
+          if (wasBusy) {
+            const target = resolveTarget(chat);
+            if (target !== null) {
+              // No blue dot on the tab the user is looking at: the shown chat's active tab while focused.
+              const looking = chat === chatIdRef.current && target.id === tabs.getSnapshot().activeId && document.hasFocus();
+              if (!looking) {
+                tabs.setSignal(target.id, raiseIdle(target.getSnapshot().signal, chat));
+              }
+            }
+          }
+          return;
+        }
+        case 'agent_control': {
+          if (ev.active === true && ev.terminal !== undefined) {
+            lastTerminal.current.set(chat, ev.terminal);
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    };
+
     // The chat's events: the agent's, and the errors (see onMessage). The hold of the terminal is fed the agent's events too.
     const handleEvent = (ev: WireEvent, chat: string) => {
       if (isSessionEvent(ev)) {
         // The terminal's own events come through handleTabEvent (see the controller); none should arrive here.
         return;
       }
+      noteSignal(ev, chat, isBusy(transcriptRef.current));
       agentTarget(ev, chat)?.applyAgentEvent(ev);
       switch (ev.type) {
         case 'integration_request':
@@ -627,7 +726,7 @@ export default function App() {
           return;
         case 'approval_request': {
           // With two or more terminals the card names the one it runs on (the backend sends its id): the card shows its title.
-          const terminal = ev.terminal === undefined ? null : tabs.label(ev.terminal);
+          const terminal = ev.terminal === undefined ? null : tabs.agentLabel(ev.terminal);
           dispatchTranscript({ type: 'agent_event', event: ev, at: Date.now(), terminal: terminal ?? undefined });
           return;
         }
@@ -672,6 +771,12 @@ export default function App() {
       if (isSessionEvent(ev)) {
         return;
       }
+      // A chat this page closed (or never made) has no record: its late events go nowhere, signals included.
+      const record = chatRecords.current.get(chat);
+      if (record === undefined) {
+        return;
+      }
+      noteSignal(ev, chat, chatBadges(record).busy);
       agentTarget(ev, chat)?.applyAgentEvent(ev);
       if (ev.type === 'done') {
         const target = agentTarget(ev, chat);
@@ -679,12 +784,7 @@ export default function App() {
           refreshControl(target, chat);
         }
       }
-      // A chat this page closed (or never made) has no record: its late events go nowhere.
-      const record = chatRecords.current.get(chat);
-      if (record === undefined) {
-        return;
-      }
-      const terminal = ev.type === 'approval_request' && ev.terminal !== undefined ? tabs.label(ev.terminal) : null;
+      const terminal = ev.type === 'approval_request' && ev.terminal !== undefined ? tabs.agentLabel(ev.terminal) : null;
       chatRecords.current.set(chat, reduceBackgroundEvent(record, ev, Date.now(), terminal));
       bumpChats();
     };
@@ -869,13 +969,27 @@ export default function App() {
         case 'settings':
           openSettings();
           return;
-        case 'new-tab':
-          void tabs.createTab(newTabsVisibleRef.current, chatIdRef.current);
+        case 'new-tab': {
+          // At the cap the strip's "+" is already disabled: the hotkey gets the same refusal as a muted notice.
+          const refusal = tabCreateRefusal(tabs.getSnapshot().ids.length);
+          if (refusal !== null) {
+            dispatchTranscript({ type: 'notice', text: refusal, muted: true });
+          } else {
+            void tabs.createTab(newTabsVisibleRef.current, chatIdRef.current);
+          }
           return;
+        }
         case 'close-tab': {
-          const id = tabs.getSnapshot().activeId;
-          if (id !== null) {
-            void tabs.close(id);
+          const { ids, activeId } = tabs.getSnapshot();
+          if (activeId === null) {
+            return;
+          }
+          // The last terminal never closes (its menu item is disabled): the hotkey gets a muted notice instead.
+          const refusal = tabCloseRefusal(ids.length);
+          if (refusal !== null) {
+            dispatchTranscript({ type: 'notice', text: refusal, muted: true });
+          } else {
+            void tabs.close(activeId);
           }
           return;
         }
@@ -972,6 +1086,10 @@ export default function App() {
     // Added before the call, so the user's line lands above the agent's replies.
     dispatchTranscript({ type: 'user_sent', clientId, text, attachments: userAttachments(attachments) });
     pendingOps.current += 1;
+    // A send starts a turn: the chat's old signals go, and the last terminal is forgotten.
+    // Before the call: the backend accepts the message and events can arrive before it resolves.
+    tabs.clearSignalsForChat(chat);
+    lastTerminal.current.delete(chat);
     try {
       await api.agentMessage(chat, text, attachments);
       return null;
@@ -1358,6 +1476,8 @@ export default function App() {
     }
     // The chat is gone on the backend: a terminal restart must not attach it again.
     tabs.forgetChat(id);
+    tabs.clearSignalsForChat(id);
+    lastTerminal.current.delete(id);
     // Still the shown chat only if the user has not switched away while the close was in flight.
     const next = nextActiveAfterClose(liveIds, id);
     if (chatIdRef.current === id && next !== null) {
@@ -1386,6 +1506,8 @@ export default function App() {
         () => {
           clearQueue();
           dispatchTranscript({ type: 'conversation_reset' });
+          tabs.clearSignalsForChat(chat);
+          lastTerminal.current.delete(chat);
           // The new conversation has a new id, which the history view marks as current. Read before the switch ends.
           return refreshStatus(chat);
         },
@@ -1424,6 +1546,9 @@ export default function App() {
     dispatchTranscript({ type: 'conversation_loaded', messages: loaded.messages, todos: loaded.todos, context: loaded.context });
     setConversationId(loaded.id);
     setPanelBody('chat');
+    // `/compact` and `/fork` switch to a new conversation: the old chat's signals go with it.
+    tabs.clearSignalsForChat(chat);
+    lastTerminal.current.delete(chat);
     refreshStatus(chat);
   };
 
@@ -2087,6 +2212,10 @@ export default function App() {
   // restarted (the strip's menu restarts one that is not the active one); the bar restarts the active one (restartShell).
   const restartTab = (target: TabController) => {
     const chat = chatIdRef.current;
+    // Only an exited shell restarts: a live shell's menu item is disabled and unactivatable, so this is the backstop.
+    if (effectiveState(target.getSnapshot().input) !== 'exited') {
+      return;
+    }
     if (target.getSnapshot().restarting) {
       return;
     }
@@ -2217,6 +2346,7 @@ export default function App() {
               busy={busy}
               thinking={transcript.thinking}
               thinkingMode={thinkingMode}
+              hasTerminal={tabs.list().some((t) => isOwnedByChat(t.getSnapshot().owner, chatId))}
               hasOlder={hasOlder(transcript)}
               onLoadOlder={() => dispatchTranscript({ type: 'older_loaded' })}
               approvalPending={pendingApproval !== null}

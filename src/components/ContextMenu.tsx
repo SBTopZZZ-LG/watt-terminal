@@ -7,6 +7,7 @@ import { edgeIndex, menuFor, menuKey, menuPlacement, stepIndex, typeaheadIndex, 
 import type { MenuItem } from '../lib/contextMenu';
 import { fieldSelectedText, resolveMenu } from '../lib/contextMenuDom';
 import type { MenuSnapshot, TabFacts, TerminalFacts, TextField } from '../lib/contextMenuDom';
+import { effectiveState } from '../lib/inputState';
 import { reportError, tabs } from '../lib/tabManager';
 import { isOwnedByChat } from '../lib/tabStrip';
 import { selectContentsOf } from '../lib/selectAll';
@@ -72,6 +73,8 @@ function tabFactsOf(id: string, chatId: string): TabFacts | null {
     visible: isOwnedByChat(owner, chatId),
     elsewhere: owner !== null && !isOwnedByChat(owner, chatId),
     canClose: tabs.getSnapshot().ids.length > 1,
+    canRestart: effectiveState(tab.getSnapshot().input) === 'exited',
+    tabHasSignal: tab.getSnapshot().signal !== null,
   };
 }
 
@@ -210,6 +213,11 @@ async function runAction(id: MenuItem['id'], snap: MenuSnapshot, props: ContextM
     case 'tab-restart':
       if (snap.tabId !== null) {
         props.onRestartTab(snap.tabId);
+      }
+      return;
+    case 'tab-signal':
+      if (snap.tabId !== null) {
+        tabs.dismissSignal(snap.tabId);
       }
       return;
     case 'tab-close':

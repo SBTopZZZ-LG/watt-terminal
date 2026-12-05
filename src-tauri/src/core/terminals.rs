@@ -3,7 +3,8 @@
 //! default one. The core knows a terminal only through this trait, so everything here is testable with fakes.
 //!
 //! The terminal set is read on every call, so a terminal assigned or unassigned during a turn is seen by the next call.
-//! A view of a terminal owns its `Arc`, so a call in flight keeps working when the terminal leaves the set.
+//! A view of a terminal owns its `Arc`, so a call in flight keeps working when the terminal leaves the set. File tool
+//! calls resolve their scope per call from the named terminal (`ChatTerminals::file_target`), read live the same way.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,13 +12,15 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::core::foreground::Foreground;
+use crate::core::fs_tools::Scope;
 use crate::core::keys::KeyPlan;
 use crate::core::llm::TurnCancel;
 use crate::core::observer::{InputState, IntegrationStatus, ObserverStatus, OpenAgentRecord};
 use crate::core::record::{Cwd, RecordSummary};
 use crate::core::session::IntegrateOutcome;
 use crate::core::tools::{
-    AgentTools, CommandView, RunOutcome, ScreenView, SendKeysOutcome, SendTarget, SessionFacts, TopLevel, TurnBudget, WaitView,
+    AgentTools, CommandView, FileTarget, RunOutcome, ScreenView, SendKeysOutcome, SendTarget, SessionFacts, TopLevel, TurnBudget,
+    WaitView,
 };
 
 /// The tools that act on one terminal. `ChatTerminals::scoped` routes a call to one of them, by its `terminal` argument or
@@ -36,7 +39,11 @@ pub fn terminal_note(ids: &[String]) -> Option<String> {
     }
     let listed: Vec<String> =
         ids.iter().enumerate().map(|(i, id)| if i == 0 { format!("{id} (default)") } else { id.clone() }).collect();
-    Some(format!("Terminals: {}. Pass `terminal` to pick one; call list_terminals for details.", listed.join(", ")))
+    Some(format!(
+        "Terminals: {}. Pass `terminal` to pick one; the default is the first, not the last one used. File tools use that \
+         terminal's project folder. The environment, project instructions and skills describe the default terminal.",
+        listed.join(", ")
+    ))
 }
 
 /// Said for `run_command` and `wait` when they reach the chat's own tools rather than a terminal's view. Only a terminal's view
@@ -52,6 +59,10 @@ pub trait Terminal: Send + Sync {
     /// The tools over this terminal, for one call. `budget` is the turn's, shared by every terminal of the turn, and `cancel`
     /// (when set) is the turn's cancel, which stops a waiting call.
     fn view(self: Arc<Self>, budget: Arc<TurnBudget>, cancel: Option<Arc<TurnCancel>>) -> Box<dyn AgentTools>;
+    /// The live file scope of this terminal now. None when no local folder is known.
+    fn fs_scope(&self) -> Option<Scope> {
+        None
+    }
 }
 
 /// Reads the terminal set of the chat, in order: the first terminal is the default.
@@ -108,6 +119,28 @@ impl ChatTerminals {
                 view.finished_summary(id).is_some() || view.open_record_ids().contains(&id)
             })
             .cloned()
+    }
+
+    /// The file scope of one file tool call: the terminal its `terminal` argument names, or the default. Read live, so a
+    /// terminal assigned or unassigned mid-turn is seen by the next call. The `terminal` argument is checked before any
+    /// file is touched, and an unknown one refuses the call with no record routing.
+    pub fn file_target(&self, args: &Value) -> Result<FileTarget, String> {
+        let terminals = self.current();
+        let Some(first) = terminals.first() else {
+            return Err(NO_TERMINAL.into());
+        };
+        let chosen = match explicit_terminal(args)? {
+            Some(id) => terminals
+                .iter()
+                .find(|t| t.id() == id)
+                .cloned()
+                .ok_or_else(|| format!("no terminal '{id}' in this chat; call list_terminals"))?,
+            None => first.clone(),
+        };
+        let view = self.view_of(&chosen);
+        // The tag rule of `scoped`: only two or more terminals name theirs.
+        let terminal = (terminals.len() >= 2).then(|| chosen.id());
+        Ok(FileTarget { scope: chosen.fs_scope(), top: view.top_level(), terminal })
     }
 
     /// `list_terminals`: one object per terminal, in order. `state`, `cwd` and `location` come from the terminal's view.
@@ -237,6 +270,10 @@ impl AgentTools for ChatTerminals {
 
     fn session_facts(&self) -> Option<SessionFacts> {
         self.default_view().session_facts()
+    }
+
+    fn fs_target(&self, args: &Value) -> Result<Option<FileTarget>, String> {
+        Ok(Some(self.file_target(args)?))
     }
 }
 
@@ -411,14 +448,19 @@ mod tests {
         assert_eq!(terminal_note(&ids(&["t1"])), None, "one terminal: the prompt is unchanged");
         assert_eq!(
             terminal_note(&ids(&["t1", "t2"])).as_deref(),
-            Some("Terminals: t1 (default), t2. Pass `terminal` to pick one; call list_terminals for details.")
+            Some(
+                "Terminals: t1 (default), t2. Pass `terminal` to pick one; the default is the first, not the last one used. \
+                 File tools use that terminal's project folder. The environment, project instructions and skills describe the \
+                 default terminal."
+            )
         );
     }
 
     /// What the fake views log: (terminal id, tool name, the level the call was bound to).
     type Log = Arc<Mutex<Vec<(String, String, Option<u64>)>>>;
 
-    /// A fake terminal: its top level, whether its precheck refuses, the records it owns, and what a wait costs.
+    /// A fake terminal: its top level, whether its precheck refuses, the records it owns, what a wait costs, and its live
+    /// file scope.
     struct Fake {
         id: &'static str,
         title: Option<&'static str>,
@@ -426,12 +468,22 @@ mod tests {
         precheck: Mutex<Option<String>>,
         records: Vec<u64>,
         wait_cost: Duration,
+        scope: Mutex<Option<Scope>>,
         log: Log,
     }
 
     impl Fake {
         fn new(id: &'static str, top: TopLevel, log: &Log) -> Arc<Fake> {
-            Arc::new(Fake { id, title: None, top, precheck: Mutex::new(None), records: Vec::new(), wait_cost: Duration::ZERO, log: log.clone() })
+            Arc::new(Fake {
+                id,
+                title: None,
+                top,
+                precheck: Mutex::new(None),
+                records: Vec::new(),
+                wait_cost: Duration::ZERO,
+                scope: Mutex::new(None),
+                log: log.clone(),
+            })
         }
     }
 
@@ -446,6 +498,10 @@ mod tests {
 
         fn view(self: Arc<Self>, budget: Arc<TurnBudget>, _cancel: Option<Arc<TurnCancel>>) -> Box<dyn AgentTools> {
             Box::new(FakeView { term: self, budget })
+        }
+
+        fn fs_scope(&self) -> Option<Scope> {
+            self.scope.lock().unwrap().clone()
         }
     }
 
@@ -688,6 +744,7 @@ mod tests {
             precheck: Mutex::new(None),
             records: vec![7],
             wait_cost: Duration::ZERO,
+            scope: Mutex::new(None),
             log: log.clone(),
         });
         let tools = chat(ids_of(&[t1, t2]), Duration::from_secs(10));
@@ -750,6 +807,7 @@ mod tests {
             precheck: Mutex::new(None),
             records: Vec::new(),
             wait_cost: Duration::ZERO,
+            scope: Mutex::new(None),
             log: log.clone(),
         });
         let t2 = Fake::new("t2", nested(7, "ssh h"), &log);
@@ -789,5 +847,118 @@ mod tests {
         assert!(tools.scoped("read_file", &json!({"terminal": "t9"})).unwrap().is_none());
         assert!(tools.scoped("list_terminals", &json!({})).unwrap().is_none());
         assert_eq!(tools.call("read_file", &json!({}), None).unwrap_err(), "unknown tool `read_file`");
+    }
+
+    /// A fake terminal with a live file scope: `dir` holds one file `name` with `content`.
+    fn scoped_fake(
+        id: &'static str,
+        dir: &std::path::Path,
+        name: &str,
+        content: &str,
+        log: &Log,
+    ) -> Arc<Fake> {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), content).unwrap();
+        let fake = Fake::new(id, TopLevel::default(), log);
+        *fake.scope.lock().unwrap() = Some(Scope::new(dir.to_path_buf(), dir.to_path_buf(), Vec::new()));
+        fake
+    }
+
+    #[test]
+    fn an_explicit_terminal_reads_that_terminal_and_no_arg_reads_the_default() {
+        use crate::core::fs_tools::run;
+        use crate::core::settings::test_support::TempDir;
+
+        let log: Log = Arc::default();
+        let a = TempDir::new();
+        let b = TempDir::new();
+        let t1 = scoped_fake("t1", &a.path().join("proj"), "a.txt", "from-a\n", &log);
+        let t2 = scoped_fake("t2", &b.path().join("proj"), "b.txt", "from-b\n", &log);
+        let tools = chat(ids_of(&[t1, t2]), Duration::from_secs(10));
+
+        let named = tools.file_target(&json!({"terminal": "t2"})).expect("t2 is owned by this chat");
+        assert_eq!(run(named.place(), "read_file", &json!({"path": "b.txt"})).unwrap(), "     1\tfrom-b\n");
+        assert!(run(named.place(), "read_file", &json!({"path": "a.txt"})).is_err(), "t2 has no a.txt");
+
+        let first = tools.file_target(&json!({})).expect("the default");
+        assert_eq!(run(first.place(), "read_file", &json!({"path": "a.txt"})).unwrap(), "     1\tfrom-a\n");
+        assert!(run(first.place(), "read_file", &json!({"path": "b.txt"})).is_err(), "t1 has no b.txt");
+    }
+
+    #[test]
+    fn an_unknown_not_owned_or_badly_typed_terminal_refuses_before_any_file_is_touched() {
+        let log: Log = Arc::default();
+        let t1 = Fake::new("t1", TopLevel::default(), &log);
+        let tools = chat(ids_of(&[t1]), Duration::from_secs(10));
+        assert_eq!(
+            tools.file_target(&json!({"terminal": "t9"})).unwrap_err(),
+            "no terminal 't9' in this chat; call list_terminals"
+        );
+        assert_eq!(
+            tools.file_target(&json!({"terminal": 3})).unwrap_err(),
+            "argument `terminal` must be a string"
+        );
+        assert!(log.lock().unwrap().is_empty(), "a refused target runs nothing");
+    }
+
+    #[test]
+    fn a_terminal_removed_mid_turn_is_refused_at_the_next_file_call() {
+        use crate::core::settings::test_support::TempDir;
+
+        let log: Log = Arc::default();
+        let tmp = TempDir::new();
+        let t1 = scoped_fake("t1", &tmp.path().join("a"), "a.txt", "a\n", &log);
+        let t2 = scoped_fake("t2", &tmp.path().join("b"), "b.txt", "b\n", &log);
+        let set: Arc<Mutex<Vec<Arc<dyn Terminal>>>> = Arc::new(Mutex::new(ids_of(&[t1, t2])));
+        let provider = set.clone();
+        let tools = ChatTerminals::new(move || provider.lock().unwrap().clone(), Duration::from_secs(10));
+        assert!(tools.file_target(&json!({"terminal": "t2"})).is_ok());
+        set.lock().unwrap().retain(|t| t.id() == "t1");
+        assert_eq!(
+            tools.file_target(&json!({"terminal": "t2"})).unwrap_err(),
+            "no terminal 't2' in this chat; call list_terminals"
+        );
+        assert!(tools.file_target(&json!({})).is_ok(), "the default is still there");
+    }
+
+    #[test]
+    fn with_no_terminal_a_file_call_refuses() {
+        let tools = ChatTerminals::new(Vec::new, Duration::from_secs(10));
+        assert_eq!(tools.file_target(&json!({})).unwrap_err(), NO_TERMINAL);
+        assert_eq!(tools.file_target(&json!({"terminal": "t1"})).unwrap_err(), NO_TERMINAL);
+    }
+
+    #[test]
+    fn a_changed_scope_is_seen_by_the_next_file_call() {
+        use crate::core::settings::test_support::TempDir;
+
+        let log: Log = Arc::default();
+        let tmp = TempDir::new();
+        let t1 = scoped_fake("t1", &tmp.path().join("a"), "v1.txt", "one\n", &log);
+        let tools = chat(ids_of(std::slice::from_ref(&t1)), Duration::from_secs(10));
+        assert!(tools.file_target(&json!({})).unwrap().scope.is_some());
+        // The terminal's folder moves: the next call sees the new scope, not the old one.
+        let moved = tmp.path().join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("v2.txt"), "two\n").unwrap();
+        *t1.scope.lock().unwrap() = Some(Scope::new(moved.clone(), moved, Vec::new()));
+        let target = tools.file_target(&json!({})).unwrap();
+        assert!(target.scope.is_some());
+        assert_eq!(
+            crate::core::fs_tools::run(target.place(), "read_file", &json!({"path": "v2.txt"})).unwrap(),
+            "     1\ttwo\n"
+        );
+    }
+
+    #[test]
+    fn the_target_names_its_terminal_only_with_two_or_more() {
+        let log: Log = Arc::default();
+        let one = chat(ids_of(&[Fake::new("t1", TopLevel::default(), &log)]), Duration::from_secs(10));
+        assert_eq!(one.file_target(&json!({})).unwrap().terminal, None);
+        let t1 = Fake::new("t1", TopLevel::default(), &log);
+        let t2 = Fake::new("t2", TopLevel::default(), &log);
+        let two = chat(ids_of(&[t1, t2]), Duration::from_secs(10));
+        assert_eq!(two.file_target(&json!({})).unwrap().terminal.as_deref(), Some("t1"));
+        assert_eq!(two.file_target(&json!({"terminal": "t2"})).unwrap().terminal.as_deref(), Some("t2"));
     }
 }

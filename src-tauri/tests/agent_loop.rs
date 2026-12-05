@@ -1645,7 +1645,7 @@ fn the_request_carries_the_system_prompt_tools_auth_session_header_and_history()
 
 #[test]
 fn the_system_text_names_the_terminals_only_when_there_are_two_or_more() {
-    let line = "Terminals: t1 (default), t2. Pass `terminal` to pick one; call list_terminals for details.";
+    let line = "Terminals: t1 (default), t2. Pass `terminal` to pick one; the default is the first, not the last one used. File tools use that terminal's project folder. The environment, project instructions and skills describe the default terminal.";
     let cases = [(vec![], None), (vec!["t1".to_string()], None), (vec!["t1".to_string(), "t2".to_string()], Some(line))];
     for (ids, expected) in cases {
         let provider = serve(vec![Script::json(text_reply("a"))]);

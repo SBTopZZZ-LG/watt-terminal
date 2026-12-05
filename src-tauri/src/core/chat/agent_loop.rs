@@ -40,7 +40,7 @@ use crate::core::chat::questions;
 use crate::core::chat::redact::Redactor;
 use crate::core::chat::todo::{self, Todo, TodoList};
 use crate::core::chat::trim::{self, TrimPlan};
-use crate::core::fs_tools::{self, Place, Scope};
+use crate::core::fs_tools;
 use crate::core::llm::{self, AssistantReply, ChatRequest, Delta, LlmError, ProviderConfig, ToolCall, TurnCancel};
 use crate::core::observer::{InputState, IntegrationStatus, ObserverStatus, OpenAgentRecord};
 use crate::core::persist::attachments::AttachmentStore;
@@ -511,8 +511,6 @@ pub struct LlmAgent {
     skills: Option<Arc<SkillIndex>>,
     /// The live text of the built-in skill's `state` file (see `with_state`). None: the file says it is not available.
     state: Option<skill_tool::StateProvider>,
-    /// The folder the file tools read in this turn (see `with_fs_scope`). None: no folder is known, so they refuse.
-    fs_scope: Option<Scope>,
     /// Saves the conversation at each checkpoint (see `with_checkpoint`).
     checkpoint: Option<Checkpoint>,
     /// The caps this turn runs under (see `with_limits`).
@@ -561,7 +559,6 @@ impl LlmAgent {
             project_rules: None,
             skills: None,
             state: None,
-            fs_scope: None,
             checkpoint: None,
             limits: LimitsSettings::default(),
             attachments: None,
@@ -658,13 +655,6 @@ impl LlmAgent {
     /// stored in the history. Without it, the file says it is not available.
     pub fn with_state(mut self, provider: skill_tool::StateProvider) -> Self {
         self.state = Some(provider);
-        self
-    }
-
-    /// The folder the file tools (core/fs_tools) read in this turn: the session's project root, else its local folder, built
-    /// when the turn starts (as the skills are). None when no local folder is known.
-    pub fn with_fs_scope(mut self, scope: Option<Scope>) -> Self {
-        self.fs_scope = scope;
         self
     }
 
@@ -1123,11 +1113,11 @@ impl LlmAgent {
                 ctx.call_fs_write(
                     name,
                     &args,
-                    || fs_tools::preview_write(self.fs_place(ctx), name, &args),
-                    || fs_tools::run_write(self.fs_place(ctx), name, &args),
+                    |place| fs_tools::preview_write(place, name, &args),
+                    |place| fs_tools::run_write(place, name, &args),
                 )
             }
-            // Read-only like `todo_write`: the file tools (core/fs_tools), on this machine only, inside this turn's folder.
+            // Read-only like `todo_write`: the file tools (core/fs_tools), in the chosen terminal's folder.
             _ if fs_tools::is_tool(name) => ctx.local_tool(name, &args, |args| self.run_fs(name, args, ctx)),
             // Chat-local like `todo_write`: answered by the user, never by the shell or an approval card. It counts
             // against neither the command cap nor the read names, and its result never stops the turn.
@@ -1153,21 +1143,11 @@ impl LlmAgent {
         (content, denied)
     }
 
-    /// Runs a file tool call in the place the shell on top gives now: this turn's folder, or a refusal when the shell is nested
-    /// (its folder is on another machine) or no folder is known. Read per call, so a shell opened mid-turn counts.
+    /// Runs a file tool call in the scope of the terminal its `terminal` argument names (the default terminal when unnamed),
+    /// read live per call. A refusal names the problem, and no file is touched.
     fn run_fs(&self, name: &str, args: &Value, ctx: &AgentCtx<'_>) -> Result<Value, String> {
-        fs_tools::run(self.fs_place(ctx), name, args).map(Value::String)
-    }
-
-    /// The place the file tools act in now: this turn's folder, or a refusal when the shell on top is nested (its folder is on
-    /// another machine) or no folder is known. Read per call, so a shell opened mid-turn counts.
-    fn fs_place(&self, ctx: &AgentCtx<'_>) -> Place<'_> {
-        let top = ctx.top_level();
-        if top.is_nested() {
-            Place::Remote { host: top.host.clone().unwrap_or_else(|| "another machine".to_string()) }
-        } else {
-            self.fs_scope.as_ref().map_or(Place::Unknown, Place::Local)
-        }
+        let target = ctx.fs_target(args)?;
+        fs_tools::run(target.place(), name, args).map(Value::String)
     }
 
     /// This turn's skill index. Without one, only the built-in skill exists.

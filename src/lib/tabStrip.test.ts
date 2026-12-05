@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { allocTabId, isOwnedByChat, neighbourAfterClose, TAB_LIMIT, tabLimitReached } from './tabStrip';
+import { allocTabId, isOwnedByChat, neighbourAfterClose, TAB_CLOSE_LAST_MESSAGE, TAB_LIMIT, TAB_LIMIT_MESSAGE, tabCloseRefusal, tabCreateRefusal, tabLimitReached } from './tabStrip';
 
 describe('tabLimitReached', () => {
   it('allows a tab below the limit and refuses one at it', () => {
@@ -41,6 +41,22 @@ describe('neighbourAfterClose', () => {
   it('is null when no other tab is left, or the id is unknown', () => {
     expect(neighbourAfterClose(['main'], 'main')).toBeNull();
     expect(neighbourAfterClose(['main', 't2'], 't9')).toBeNull();
+  });
+});
+
+describe('tabCloseRefusal', () => {
+  it('refuses the last terminal and allows two or more', () => {
+    expect(tabCloseRefusal(1)).toBe(TAB_CLOSE_LAST_MESSAGE);
+    expect(tabCloseRefusal(1)).toBe('The last terminal cannot be closed.');
+    expect(tabCloseRefusal(2)).toBeNull();
+  });
+});
+
+describe('tabCreateRefusal', () => {
+  it('refuses at the cap and allows one below it', () => {
+    expect(tabCreateRefusal(19)).toBeNull();
+    expect(tabCreateRefusal(20)).toBe(TAB_LIMIT_MESSAGE);
+    expect(tabCreateRefusal(21)).toBe(TAB_LIMIT_MESSAGE);
   });
 });
 

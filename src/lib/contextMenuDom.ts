@@ -23,8 +23,12 @@ export interface TabFacts {
   visible: boolean;
   /** The terminal may be closed (it is not the last one). */
   canClose: boolean;
+  /** The shell has exited, so Restart can run. */
+  canRestart: boolean;
   /** Another chat owns the terminal (the item moves it to this one). Absent or false: none does, or this chat does. */
   elsewhere?: boolean;
+  /** The terminal has a signal (attention, error, idle), so Dismiss signal is offered. */
+  tabHasSignal: boolean;
 }
 
 export type TextField = HTMLInputElement | HTMLTextAreaElement;
@@ -127,7 +131,7 @@ export function resolveMenu(
     if (id === null || facts === null) {
       return null;
     }
-    const ctx: MenuContext = { ...emptyContext('tab'), tabVisible: facts.visible, tabOther: facts.elsewhere === true, tabCanClose: facts.canClose };
+    const ctx: MenuContext = { ...emptyContext('tab'), tabVisible: facts.visible, tabOther: facts.elsewhere === true, tabCanClose: facts.canClose, tabCanRestart: facts.canRestart, tabHasSignal: facts.tabHasSignal };
     return { ...base, ctx, tabId: id };
   }
 

@@ -10,6 +10,24 @@ export function tabLimitReached(count: number): boolean {
   return count >= TAB_LIMIT;
 }
 
+/** Why a terminal cannot close now (the last one never closes), or null when it can. */
+export const TAB_CLOSE_LAST_MESSAGE = 'The last terminal cannot be closed.';
+
+export function tabCloseRefusal(count: number): string | null {
+  if (count <= 1) {
+    return TAB_CLOSE_LAST_MESSAGE;
+  }
+  return null;
+}
+
+/** Why a terminal cannot open now (the strip is full), or null when it can. */
+export function tabCreateRefusal(count: number): string | null {
+  if (count >= TAB_LIMIT) {
+    return TAB_LIMIT_MESSAGE;
+  }
+  return null;
+}
+
 /**
  * The next free id `t<N>` from `counter` on, skipping ids already taken (a reload keeps the backend's terminals, and the
  * counter starts again). Returns the id and the counter to pass next time.

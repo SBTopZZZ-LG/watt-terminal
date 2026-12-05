@@ -10,8 +10,22 @@ vi.mock('@tauri-apps/api/core', () => ({
     constructor(public onmessage: (value: unknown) => void) {}
   },
 }));
-// The controller is not needed here (and would load the terminal library).
-vi.mock('./tab', () => ({ TabController: class {} }));
+// The controller is not needed here (and would load the terminal library). The mock keeps owner and signal so the
+// owner-change clear is under test; only the store notify mattered before.
+vi.mock('./tab', () => ({
+  TabController: class {
+    snapshot: { owner: string | null; signal: unknown } = { owner: null, signal: null };
+    getSnapshot() {
+      return this.snapshot;
+    }
+    setOwner(owner: string | null) {
+      this.snapshot = { ...this.snapshot, owner };
+    }
+    setSignal(signal: unknown) {
+      this.snapshot = { ...this.snapshot, signal };
+    }
+  },
+}));
 
 // Imported after the mocks, so tabManager.ts and api.ts take the mocked modules.
 const { TabManager } = await import('./tabManager');
@@ -176,5 +190,45 @@ describe('TabManager chat channels', () => {
     await expect(manager.createChat()).rejects.toBe('attach refused');
     expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(['create_chat', 'attach_chat', 'close_chat']);
     expect(invoke.mock.calls[2]).toEqual(['close_chat', { chatId: 'c2' }]);
+  });
+
+  it('refresh notifies the store once, so App re-renders on ownership changes', async () => {
+    const manager = new TabManager();
+    manager.ensure('t1');
+    invoke.mockImplementation(async (cmd: string) => (cmd === 'list_tabs' ? [{ id: 't1', owner: 'main' }] : undefined));
+    const listener = vi.fn();
+    manager.subscribeStore(listener);
+    await manager.refresh();
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('an owner change clears the tab signal; the same owner keeps it', async () => {
+    const manager = new TabManager();
+    manager.ensure('t1');
+    manager.setSignal('t1', { kind: 'error', chat: 'main' });
+    invoke.mockImplementation(async (cmd: string) => (cmd === 'list_tabs' ? [{ id: 't1', owner: 'main' }] : undefined));
+    await manager.refresh();
+    // null -> main is a change: the signal goes.
+    expect(manager.get('t1')?.getSnapshot().signal).toBeNull();
+    manager.setSignal('t1', { kind: 'error', chat: 'main' });
+    await manager.refresh();
+    // main -> main is no change: the signal stays.
+    expect(manager.get('t1')?.getSnapshot().signal).toEqual({ kind: 'error', chat: 'main' });
+  });
+
+  it('acknowledge mutes attention and clears error; dismiss and chat clears go fully', async () => {
+    const manager = new TabManager();
+    manager.ensure('t1');
+    manager.setSignal('t1', { kind: 'attention', chat: 'main', callId: 'a1', muted: false });
+    manager.acknowledgeSignal('t1');
+    expect(manager.get('t1')?.getSnapshot().signal).toEqual({ kind: 'attention', chat: 'main', callId: 'a1', muted: true });
+    manager.dismissSignal('t1');
+    expect(manager.get('t1')?.getSnapshot().signal).toBeNull();
+    manager.setSignal('t1', { kind: 'error', chat: 'main' });
+    manager.acknowledgeSignal('t1');
+    expect(manager.get('t1')?.getSnapshot().signal).toBeNull();
+    manager.setSignal('t1', { kind: 'idle', chat: 'main' });
+    manager.clearSignalsForChat('main');
+    expect(manager.get('t1')?.getSnapshot().signal).toBeNull();
   });
 });

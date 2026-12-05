@@ -169,6 +169,15 @@ impl EventSink for EventsSink {
     }
 }
 
+/// The data the live file scope needs, snapshotted when the tab spawns: the home directory and the
+/// guarded folders. A snapshot (not the app handle) so the manifest-less Windows `cargo test --lib`
+/// binary never imports `comctl32`.
+#[derive(Clone)]
+struct FsDirs {
+    home: Option<PathBuf>,
+    guarded: Vec<PathBuf>,
+}
+
 /// One terminal: a shell (PTY) with its frontend data and session-event channels. `owner` is the chat it belongs to.
 pub struct Tab {
     /// The terminal's id (the tab id the frontend uses). The model names it in `terminal`.
@@ -184,6 +193,8 @@ pub struct Tab {
     seq: u64,
     /// The title shown for the terminal and given to the model, set by `set_tab_title`. None when there is none.
     title: Mutex<Option<String>>,
+    /// The home directory and guarded folders, for the live file scope (`Terminal::fs_scope`).
+    fs_dirs: FsDirs,
 }
 
 impl Tab {
@@ -208,6 +219,11 @@ impl Terminal for Tab {
             tools = tools.with_cancel(cancel);
         }
         Box::new(tools)
+    }
+
+    /// The live file scope of this terminal now: its local directory, else None.
+    fn fs_scope(&self) -> Option<Scope> {
+        live_fs_scope(&self.fs_dirs, &self.session)
     }
 }
 
@@ -607,6 +623,7 @@ struct StartResult {
 }
 
 /// Starts the session, or re-attaches to it. Rows and cols apply only when spawning; call `resize` after attaching.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn start_session(
     session_id: String,
@@ -614,15 +631,17 @@ async fn start_session(
     cols: u16,
     on_data: Channel<InvokeResponseBody>,
     on_events: Channel<Value>,
+    app: tauri::AppHandle,
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
 ) -> Result<StartResult, String> {
-    attach_or_spawn(&reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None)
+    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None)
 }
 
 /// Starts a new shell when the terminal has exited: the dead tab is removed and a fresh one spawned under the same id,
 /// with a new nonce. Its chat keeps its conversation, which is told about the new shell once, so the transcript the
 /// frontend keeps still matches the backend. Otherwise this is start_session (idempotent).
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn restart_session(
     session_id: String,
@@ -630,6 +649,7 @@ async fn restart_session(
     cols: u16,
     on_data: Channel<InvokeResponseBody>,
     on_events: Channel<Value>,
+    app: tauri::AppHandle,
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
 ) -> Result<StartResult, String> {
@@ -657,13 +677,14 @@ async fn restart_session(
         }
         None => None,
     };
-    attach_or_spawn(&reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, owner)
+    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, owner)
 }
 
 /// Attaches to the tab `session_id`, spawning its shell first if there is none. `shim_id` names the shim directory on
 /// spawn. `owner` is the chat a restarted tab keeps; a fresh spawn has none, except `MAIN`, which joins chat `MAIN`.
 #[allow(clippy::too_many_arguments)]
 fn attach_or_spawn(
+    fs_dirs: FsDirs,
     reg: &Reg,
     chats: &ChatReg,
     session_id: &str,
@@ -690,6 +711,7 @@ fn attach_or_spawn(
             owner: Mutex::new(owner),
             seq: next_tab_seq(),
             title: Mutex::new(None),
+            fs_dirs,
         })
     })?;
     if let Some((data, events)) = pending.take() {
@@ -838,10 +860,9 @@ async fn agent_message(
     let chat = chat_of(&chats, &chat_id)?;
     let tab = default_tab(&reg, &chat_id);
     // The project instructions come from the terminal's live working directory, read once before the
-    // turn starts. Anything unreadable just means no rules; it never fails the turn.
+    // turn starts. Anything unreadable just means no rules; it never fails the turn. File tools read their scope
+    // per call from the named terminal instead (core/terminals `file_target`).
     let project_root = tab.as_deref().and_then(|tab| session_project_root(&app, tab));
-    // The folder the file tools read this turn (core/fs_tools), from the same live directory.
-    let fs_scope = tab.as_deref().and_then(|tab| fs_scope_for(&app, tab, project_root.clone()));
     let project_rooted_rules =
         project_root.as_ref().and_then(|root| instructions::load(root).map(|rules| (root.clone(), rules)));
     let project_rules = project_rooted_rules.as_ref().map(|(_, rules)| rules.clone());
@@ -916,7 +937,6 @@ async fn agent_message(
                     .with_project_rules(project_rules)
                     .with_skills(skill_index)
                     .with_state(live_state)
-                    .with_fs_scope(fs_scope)
                     .with_checkpoint(checkpoint)
                     .with_limits(limits)
                     .with_no_vision(chat.conversation.no_vision())
@@ -1337,14 +1357,24 @@ fn is_local_cwd(cwd: &Cwd) -> bool {
     cwd.host.is_empty() || cwd.host == "localhost" || cwd.host == local_host()
 }
 
-/// The folder the file tools (core/fs_tools) may read in a turn: the session's project root, else its local directory. None
-/// while a nested shell is on top (its directory is on another machine), or when the local directory is not on this machine.
-fn fs_scope_for(app: &tauri::AppHandle, tab: &Tab, project_root: Option<PathBuf>) -> Option<Scope> {
-    let cwd = tab.session.local_cwd().filter(is_local_cwd)?;
+/// The live file scope of one terminal (core/terminals `Terminal::fs_scope`): its project root. None while a nested
+/// shell is on top (its directory is on another machine), when the local directory is not on this machine, or without a
+/// usable root. Read per file call, so a directory change between calls is seen by the next one.
+fn live_fs_scope(dirs: &FsDirs, session: &Session) -> Option<Scope> {
+    let cwd = session.local_cwd().filter(is_local_cwd)?;
     let local = PathBuf::from(&cwd.path);
-    let root = project_root.unwrap_or_else(|| local.clone());
+    let workspace =
+        workspace_for(Some((cwd.host.as_str(), cwd.path.as_str())), local_host(), dirs.home.as_deref(), &[]);
+    if workspace.root.is_empty() {
+        return None;
+    }
     // Watt's own folders and the secrets file: the file tools never read or write them, whatever the paths are.
-    Some(Scope::new(root, local, guarded_paths(app)))
+    Some(Scope::new(PathBuf::from(workspace.root), local, dirs.guarded.clone()))
+}
+
+/// The file-scope data of a new tab, snapshotted from the app handle (see `FsDirs`).
+fn fs_dirs(app: &tauri::AppHandle) -> FsDirs {
+    FsDirs { home: app.path().home_dir().ok(), guarded: guarded_paths(app) }
 }
 
 /// The skills for the settings view (core/skills): the folders in use, the skills in them and the ones switched off. The
