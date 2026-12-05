@@ -64,7 +64,7 @@ export const api = {
   restartSession(sessionId: string, rows: number, cols: number, onData: Channel<ArrayBuffer>, onEvents: Channel<WireEvent>) {
     return invoke<StartResult>('restart_session', { sessionId, rows, cols, onData, onEvents });
   },
-  /** Removes a terminal and kills its shell, at any time. An agent turn that held it is not cancelled. */
+  /** Removes a terminal and kills its shell. Refused while the owning chat has a turn running; an unowned terminal closes at any time. */
   closeSession(sessionId: string) {
     return invoke<void>('close_session', { sessionId });
   },

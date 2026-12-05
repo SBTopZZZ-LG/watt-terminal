@@ -456,6 +456,16 @@ fn assign_tab(reg: &Reg, chats: &ChatReg, chat_id: &str, tab_id: &str, on: bool)
     Ok(())
 }
 
+/// The idle-turn gate: the chat's turn-cancel lock, held while the caller changes the chat's terminals, so no turn
+/// can start in the gap. Refused while the agent is busy: the caller leaves everything untouched.
+fn idle_turn(chat: &Chat) -> Result<MutexGuard<'_, Option<Arc<TurnCancel>>>, String> {
+    let turn = lock(&chat.turn_cancel);
+    if chat.agent_busy.load(Ordering::SeqCst) {
+        return Err(BUSY_REFUSAL.into());
+    }
+    Ok(turn)
+}
+
 /// The chats in lock order, by id. Code that locks several chats (the conversation deletes) takes them in this order,
 /// so two of them cannot deadlock.
 fn in_lock_order(mut chats: Vec<Arc<Chat>>) -> Vec<Arc<Chat>> {
@@ -635,12 +645,15 @@ async fn start_session(
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
 ) -> Result<StartResult, String> {
-    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None)
+    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None, None, true)
 }
 
 /// Starts a new shell when the terminal has exited: the dead tab is removed and a fresh one spawned under the same id,
-/// with a new nonce. Its chat keeps its conversation, which is told about the new shell once, so the transcript the
-/// frontend keeps still matches the backend. Otherwise this is start_session (idempotent).
+/// with the same owner and order and a new nonce. Refused while the owning chat has a turn running: the idle-turn gate
+/// is held from the removal through the spawn and the shell notices, so no turn can start in the gap. There is no
+/// cancel and no wait: a refused restart leaves the dead tab alone. Its chat keeps its conversation, which is told
+/// about the new shell once, so the transcript the frontend keeps still matches the backend. Otherwise this is
+/// start_session (idempotent).
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn restart_session(
@@ -653,35 +666,115 @@ async fn restart_session(
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
 ) -> Result<StartResult, String> {
-    // Checked and removed under the registry lock, so two restarts cannot each remove the other's new session.
-    let old = reg.remove_if(&session_id, |tab| tab.session.state() == InputState::Exited);
-    // The owning chat's turn may still be running: keep it cancelled (its approvals are denied and its `run_command`
-    // stops waiting), then wait for it to end so the carried conversation is final. Past the bound the restart goes on
-    // anyway with whatever the conversation holds.
-    let owner = match old {
-        Some(old) => {
-            let owner = old.owner_id();
-            if let Some(chat) = owner.as_deref().and_then(|id| chats.get(id)) {
-                chat.cancel_turn();
-                for _ in 0..200 {
-                    if !chat.agent_busy.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+    // Looked up without removing, so two restarts cannot each remove the other's new tab.
+    let Some(old) = reg.get(&session_id) else {
+        return attach_or_spawn(
+            fs_dirs(&app),
+            &reg,
+            &chats,
+            &session_id,
+            &next_shim_id(),
+            rows,
+            cols,
+            on_data,
+            on_events,
+            None,
+            None,
+            true,
+        );
+    };
+    if old.session.state() != InputState::Exited {
+        // A live shell never restarts: this is an attach, as start_session.
+        return attach_or_spawn(
+            fs_dirs(&app),
+            &reg,
+            &chats,
+            &session_id,
+            &next_shim_id(),
+            rows,
+            cols,
+            on_data,
+            on_events,
+            None,
+            None,
+            true,
+        );
+    }
+    let owner = old.owner_id();
+    let seq = old.seq;
+    let Some(chat) = owner.as_deref().and_then(|id| chats.get(id)).filter(|chat| !chat.closed.load(Ordering::SeqCst))
+    else {
+        // No owning chat (or it is closed): an unowned restart, with no gate and no shell notices.
+        let removed = reg.remove_if(&session_id, |tab| std::ptr::eq(tab, &*old));
+        return match attach_or_spawn(
+            fs_dirs(&app),
+            &reg,
+            &chats,
+            &session_id,
+            &next_shim_id(),
+            rows,
+            cols,
+            on_data,
+            on_events,
+            None,
+            Some(seq),
+            false,
+        ) {
+            Ok(result) => Ok(result),
+            Err(e) => {
+                // The spawn failed: put the dead tab back, but only if this path removed it.
+                if removed.is_some() {
+                    reg.insert_if_absent(&session_id, old);
                 }
+                Err(e)
+            }
+        }
+    };
+    // The idle-turn gate, held through the removal, the spawn and the shell notices below, so no turn can start in
+    // the gap. Never awaited under: the spawn runs on the calling thread, blocking no async task.
+    let _idle = idle_turn(&chat)?;
+    // The owner may have moved while the gate was taken: never act on the wrong chat, refuse and retry instead.
+    if old.owner_id() != owner {
+        return Err("the terminal changed owner; try again".into());
+    }
+    if reg.remove_if(&session_id, |tab| std::ptr::eq(tab, &*old) && tab.session.state() == InputState::Exited).is_none()
+    {
+        return Err("the terminal changed; try again".into());
+    }
+    match attach_or_spawn(
+        fs_dirs(&app),
+        &reg,
+        &chats,
+        &session_id,
+        &next_shim_id(),
+        rows,
+        cols,
+        on_data,
+        on_events,
+        owner,
+        Some(seq),
+        false,
+    ) {
+        Ok(result) => {
+            if result.spawned {
                 // The new shell is a new session: the next turn is told so, once (see `Conversation::note_new_shell_session`).
                 chat.conversation.note_new_shell_session();
                 chat.reset_for_new_shell();
             }
-            owner
+            Ok(result)
         }
-        None => None,
-    };
-    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, owner)
+        Err(e) => {
+            // The spawn failed: put the dead tab back, so the terminal is still listed.
+            reg.insert_if_absent(&session_id, old);
+            Err(e)
+        }
+    }
 }
 
 /// Attaches to the tab `session_id`, spawning its shell first if there is none. `shim_id` names the shim directory on
-/// spawn. `owner` is the chat a restarted tab keeps; a fresh spawn has none, except `MAIN`, which joins chat `MAIN`.
+/// spawn. `owner` is the chat a restarted tab keeps, `seq` its kept order; a fresh spawn has neither, except `MAIN`,
+/// which joins chat `MAIN`. `bootstrap_main` lets a start attach `MAIN` to chat `MAIN`: a restart never bootstraps, so
+/// a moved `main` tab is not pulled back and taking the gate cannot deadlock against `assign_tab`.
 #[allow(clippy::too_many_arguments)]
 fn attach_or_spawn(
     fs_dirs: FsDirs,
@@ -694,6 +787,8 @@ fn attach_or_spawn(
     on_data: Channel<InvokeResponseBody>,
     on_events: Channel<Value>,
     owner: Option<String>,
+    seq: Option<u64>,
+    bootstrap_main: bool,
 ) -> Result<StartResult, String> {
     let mut pending = Some((on_data, on_events));
     let (tab, spawned) = reg.get_or_insert_with(session_id, || -> Result<Tab, String> {
@@ -709,7 +804,7 @@ fn attach_or_spawn(
             channels,
             agent_control: AtomicBool::new(false),
             owner: Mutex::new(owner),
-            seq: next_tab_seq(),
+            seq: seq.unwrap_or_else(next_tab_seq),
             title: Mutex::new(None),
             fs_dirs,
         })
@@ -717,9 +812,14 @@ fn attach_or_spawn(
     if let Some((data, events)) = pending.take() {
         reattach_channels(&tab.channels, data, events, || tab.session.reset_flow_control());
     }
-    if let Some(chat_id) = owner_for_session(session_id) {
-        ensure_chat(chats, chat_id)?;
-        assign_tab(reg, chats, chat_id, session_id, true)?;
+    if bootstrap_main
+        && let Some(chat_id) = owner_for_session(session_id)
+    {
+        // A new or unowned tab joins its chat on start; one moved to another chat stays there.
+        if spawned || tab.owner_id().is_none() {
+            ensure_chat(chats, chat_id)?;
+            assign_tab(reg, chats, chat_id, session_id, true)?;
+        }
     }
     Ok(StartResult { spawned, nonce: tab.session.nonce().to_string() })
 }
@@ -855,17 +955,8 @@ async fn agent_message(
     persist: State<'_, PersistState>,
     settings: State<'_, SettingsState>,
 ) -> Result<(), String> {
-    // A chat with no terminal runs its turn too. The project, the folder and the rules come from the default terminal when
-    // there is one, and are none otherwise.
+    // A chat with no terminal runs its turn too.
     let chat = chat_of(&chats, &chat_id)?;
-    let tab = default_tab(&reg, &chat_id);
-    // The project instructions come from the terminal's live working directory, read once before the
-    // turn starts. Anything unreadable just means no rules; it never fails the turn. File tools read their scope
-    // per call from the named terminal instead (core/terminals `file_target`).
-    let project_root = tab.as_deref().and_then(|tab| session_project_root(&app, tab));
-    let project_rooted_rules =
-        project_root.as_ref().and_then(|root| instructions::load(root).map(|rules| (root.clone(), rules)));
-    let project_rules = project_rooted_rules.as_ref().map(|(_, rules)| rules.clone());
     let prepared = prepare(&attachments.unwrap_or_default())?;
     // Reading a saved model touches the Keychain, so it runs on the blocking pool.
     let service = settings.0.clone();
@@ -880,6 +971,15 @@ async fn agent_message(
     let (history, todos, conversation_id) = chat.begin_turn(&cancel)?;
     // Opened for an agent turn only: side commands also take the slot through `begin_turn`, and never get a mailbox.
     chat.steer.open();
+    // The default terminal and the project instructions come from the terminal's live working directory, read after the
+    // turn starts, so a send racing a terminal restart reads the committed terminal, not the dead tab the restart
+    // removed. A chat with no terminal runs with none. Anything unreadable just means no rules; it never fails the
+    // turn. File tools read their scope per call from the named terminal instead (core/terminals `file_target`).
+    let tab = default_tab(&reg, &chat_id);
+    let project_root = tab.as_deref().and_then(|tab| session_project_root(&app, tab));
+    let project_rooted_rules =
+        project_root.as_ref().and_then(|root| instructions::load(root).map(|rules| (root.clone(), rules)));
+    let project_rules = project_rooted_rules.as_ref().map(|(_, rules)| rules.clone());
     // Announced once per root and rules text: a repeat stays quiet, and no file means no notice.
     // Never stored in the history; the rules themselves ride the turn's system message only.
     if let Some((root, rules)) = project_rooted_rules.as_ref() {
@@ -2380,10 +2480,33 @@ fn list_tabs(reg: State<'_, Reg>) -> Vec<TabInfo> {
         .collect()
 }
 
-/// Closes a terminal: it is removed and its shell killed, whatever it runs. An agent turn that held it is not cancelled:
-/// its next call to the terminal errors. Allowed at any time.
+/// Closes a terminal: it is removed and its shell killed. An owned terminal closes only while its chat is idle:
+/// the idle-turn gate is held for the removal, so no turn can start with the terminal and lose it mid-turn; a running
+/// turn refuses with `BUSY_REFUSAL`, leaving the tab and the shell untouched. The gate is dropped before the kill. An
+/// unowned terminal (or one whose owner chat is closed or missing) still closes at any time.
 #[tauri::command]
-fn close_session(session_id: String, reg: State<'_, Reg>) -> Result<(), String> {
+fn close_session(session_id: String, reg: State<'_, Reg>, chats: State<'_, ChatReg>) -> Result<(), String> {
+    let tab = tab_of(&reg, &session_id)?;
+    if let Some(owner) = tab.owner_id()
+        && let Some(chat) = chats.get(&owner).filter(|chat| !chat.closed.load(Ordering::SeqCst))
+    {
+        // The idle-turn gate: a turn starting in the gap would take the removed terminal. Busy means refusal, with
+        // the tab and the shell untouched.
+        let idle = idle_turn(&chat)?;
+        // The owner may have moved while the gate was taken: never close the wrong chat's terminal, retry instead.
+        if tab.owner_id() != Some(owner.clone()) {
+            return Err("the terminal changed owner; try again".into());
+        }
+        let removed = reg.remove_if(&session_id, |t| std::ptr::eq(t, &*tab));
+        drop(idle);
+        let Some(removed) = removed else {
+            return Err("the terminal changed; try again".into());
+        };
+        // A running turn may still hold the tab's session, so the shell is killed here, not when the last reference drops.
+        removed.session.kill();
+        return Ok(());
+    }
+    // No owning chat (or it is closed): an unowned close, as before.
     let tab = reg.remove(&session_id).ok_or_else(|| no_session(&session_id))?;
     // A running turn may still hold the tab's session, so the shell is killed here, not when the last reference drops.
     tab.session.kill();
@@ -2640,6 +2763,24 @@ mod tests {
             Err("that terminal belongs to another chat".to_string())
         );
         assert_eq!(owner_change(Some("other"), "main", false, false), Ok(false));
+    }
+
+    #[test]
+    fn idle_turn_admits_an_idle_chat_and_holds_its_lock() {
+        let chat = Arc::new(Chat::new("main").unwrap());
+        let idle = idle_turn(&chat).expect("an idle chat opens the gate");
+        assert!(chat.turn_cancel.try_lock().is_err(), "the gate holds the turn-cancel lock");
+        drop(idle);
+        assert!(chat.turn_cancel.try_lock().is_ok(), "dropping the gate frees the slot");
+    }
+
+    #[test]
+    fn idle_turn_refuses_a_busy_chat_and_leaves_it_busy() {
+        let chat = Arc::new(Chat::new("main").unwrap());
+        chat.agent_busy.store(true, Ordering::SeqCst);
+        assert_eq!(idle_turn(&chat).err().as_deref(), Some(BUSY_REFUSAL));
+        assert!(chat.agent_busy.load(Ordering::SeqCst), "a refused gate leaves the turn running");
+        assert!(chat.turn_cancel.try_lock().is_ok(), "a refused gate holds no lock");
     }
 
     #[test]

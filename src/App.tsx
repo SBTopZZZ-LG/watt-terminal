@@ -2208,8 +2208,10 @@ export default function App() {
   };
 
   // Starts a new shell after the old one exited. The terminal is cleared first, so nothing from the old shell
-  // shows up in the new one. Focus moves to the terminal when the new shell starts (see focusAfter). Any terminal can be
-  // restarted (the strip's menu restarts one that is not the active one); the bar restarts the active one (restartShell).
+  // shows up in the new one; the queue, the transcript, the approval card and the agent-control flag publish only after
+  // the backend restart succeeds, so a refused restart hides nothing. Focus moves to the terminal when the new shell
+  // starts (see focusAfter). Any terminal can be restarted (the strip's menu restarts one that is not the active one);
+  // the bar restarts the active one (restartShell).
   const restartTab = (target: TabController) => {
     const chat = chatIdRef.current;
     // Only an exited shell restarts: a live shell's menu item is disabled and unactivatable, so this is the backstop.
@@ -2223,15 +2225,18 @@ export default function App() {
     target.resetForNewSession();
     // The chat's own terminal: the same conversation goes on, so what was queued comes back into the input rather than
     // being dropped. Another chat's or an unassigned terminal has none of that in this chat.
-    if (isOwnedByChat(target.getSnapshot().owner, chat)) {
-      returnQueued();
-      clearQueue();
-      dispatchTranscript({ type: 'session_reset' });
-      setAgentReq((cur) => agentRequestClosedBySession(cur));
-    }
-    target.resetAgentControl();
+    const owned = isOwnedByChat(target.getSnapshot().owner, chat);
     target
       .restart()
+      .then(() => {
+        if (owned) {
+          returnQueued();
+          clearQueue();
+          dispatchTranscript({ type: 'session_reset' });
+          setAgentReq((cur) => agentRequestClosedBySession(cur));
+        }
+        target.resetAgentControl();
+      })
       .then(() => api.getStatus(chat, target.id))
       .then((s) => applyStatusFor(s, target, chat))
       .then(() => target.fitToContainer())
