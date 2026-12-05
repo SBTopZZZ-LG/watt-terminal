@@ -265,17 +265,21 @@ export class TabController {
   }
 
   /**
-   * Clears the terminal for a new shell. Bytes the old shell already handed to xterm are parsed first, then wiped: the reset
-   * is queued behind them, and the new shell's bytes arrive only after the reset is queued (restart() is called right after
-   * this). Command marks are reset in the same step, so old marks cannot pair with new records.
+   * Clears the terminal for a new shell. Bytes the old shell already handed to xterm are parsed first, then wiped: the
+   * reset runs behind them, and the promise resolves only after the reset has run. The caller must await this before
+   * starting the backend restart, so the new shell's prompt cannot arrive before the reset and be wiped by it.
+   * Command marks are reset in the same step, so old marks cannot pair with new records.
    */
-  resetForNewSession(): void {
+  resetForNewSession(): Promise<void> {
     this.epoch += 1;
     this.coalescer.discard();
     this.patch({ signal: null });
-    this.term.write('', () => {
-      this.term.reset();
-      this.marks.reset();
+    return new Promise<void>((resolve) => {
+      this.term.write('', () => {
+        this.term.reset();
+        this.marks.reset();
+        resolve();
+      });
     });
   }
 

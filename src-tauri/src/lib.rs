@@ -246,6 +246,9 @@ pub struct Chat {
     steer: Steer,
     /// Set by `close_chat`. A closed chat takes no turn and no terminal, so a stale handle cannot revive it.
     closed: AtomicBool,
+    /// Set while `restart_session` stops the running turn and respawns the shell. `begin_turn` refuses while set,
+    /// so no new turn starts in the cancel/wait window.
+    restarting: AtomicBool,
 }
 
 impl Chat {
@@ -260,6 +263,7 @@ impl Chat {
             project_rules_seen: Mutex::new(None),
             steer: Steer::default(),
             closed: AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
         })
     }
 
@@ -349,6 +353,9 @@ impl Chat {
         let mut slot = lock(&self.turn_cancel);
         if self.closed.load(Ordering::SeqCst) {
             return Err(format!("no chat {}", self.id));
+        }
+        if self.restarting.load(Ordering::SeqCst) {
+            return Err("the terminal is restarting; try again in a moment".into());
         }
         if self.agent_busy.swap(true, Ordering::SeqCst) {
             return Err("the agent is still working on the previous message".into());
@@ -464,6 +471,23 @@ fn idle_turn(chat: &Chat) -> Result<MutexGuard<'_, Option<Arc<TurnCancel>>>, Str
         return Err(BUSY_REFUSAL.into());
     }
     Ok(turn)
+}
+
+/// Holds `Chat::restarting` while `restart_session` stops the running turn and respawns the shell. `begin_turn`
+/// refuses while the flag is set, so no new turn starts in the cancel/wait window. Cleared on drop, even on error.
+struct RestartFlag<'a>(&'a AtomicBool);
+
+impl<'a> RestartFlag<'a> {
+    fn set(chat: &'a Chat) -> Self {
+        chat.restarting.store(true, Ordering::SeqCst);
+        RestartFlag(&chat.restarting)
+    }
+}
+
+impl Drop for RestartFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The chats in lock order, by id. Code that locks several chats (the conversation deletes) takes them in this order,
@@ -649,11 +673,12 @@ async fn start_session(
 }
 
 /// Starts a new shell when the terminal has exited: the dead tab is removed and a fresh one spawned under the same id,
-/// with the same owner and order and a new nonce. Refused while the owning chat has a turn running: the idle-turn gate
-/// is held from the removal through the spawn and the shell notices, so no turn can start in the gap. There is no
-/// cancel and no wait: a refused restart leaves the dead tab alone. Its chat keeps its conversation, which is told
-/// about the new shell once, so the transcript the frontend keeps still matches the backend. Otherwise this is
-/// start_session (idempotent).
+/// with the same owner and order and a new nonce. A running turn of the owning chat is stopped first and waited for
+/// (up to 5s): a shell can exit while a turn is still running, and refusing then would leave the dead tab with no way
+/// back. A turn that will not stop refuses the restart instead, leaving the dead tab alone. Otherwise the idle-turn
+/// gate is held from the removal through the spawn and the shell notices, so no turn can start in the gap. Its chat
+/// keeps its conversation, which is told about the new shell once, so the transcript the frontend keeps still matches
+/// the backend. Otherwise this is start_session (idempotent).
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn restart_session(
@@ -730,6 +755,20 @@ async fn restart_session(
             }
         }
     };
+    // The restart stops the running turn first: a shell can exit while a turn is still running (a pending approval
+    // with the shell dead), and refusing then would strand the dead tab. The flag blocks new turns from the cancel
+    // through the respawn; the cancel itself takes no gate. The wait polls with no lock held, so the ending turn can
+    // still take the turn-cancel lock to finish. A turn that will not stop refuses the restart, leaving the dead tab.
+    let _restarting = RestartFlag::set(&chat);
+    chat.cancel_turn();
+    let mut waited = 0;
+    while chat.agent_busy.load(Ordering::SeqCst) {
+        if waited >= 5000 {
+            return Err("the agent turn would not stop; cancel it and try again".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        waited += 25;
+    }
     // The idle-turn gate, held through the removal, the spawn and the shell notices below, so no turn can start in
     // the gap. Never awaited under: the spawn runs on the calling thread, blocking no async task.
     let _idle = idle_turn(&chat)?;
@@ -2843,6 +2882,18 @@ mod tests {
         chat.closed.store(true, Ordering::SeqCst);
         assert!(chat.begin_turn(&Arc::new(TurnCancel::new())).is_err());
         assert!(!chat.agent_busy.load(Ordering::SeqCst), "a refused turn leaves the chat idle");
+    }
+
+    #[test]
+    fn begin_turn_refuses_while_restarting_and_succeeds_after_it_clears() {
+        let chat = Chat::new("c9").unwrap();
+        let _flag = RestartFlag::set(&chat);
+        assert!(chat.restarting.load(Ordering::SeqCst), "the flag marks the restart");
+        assert!(chat.begin_turn(&Arc::new(TurnCancel::new())).is_err());
+        assert!(!chat.agent_busy.load(Ordering::SeqCst), "a refused turn leaves the chat idle");
+        drop(_flag);
+        assert!(!chat.restarting.load(Ordering::SeqCst), "dropping the flag clears it");
+        assert!(chat.begin_turn(&Arc::new(TurnCancel::new())).is_ok(), "a turn starts once the restart clears");
     }
 
     #[test]

@@ -60,7 +60,7 @@ export const api = {
   startSession(sessionId: string, rows: number, cols: number, onData: Channel<ArrayBuffer>, onEvents: Channel<WireEvent>) {
     return invoke<StartResult>('start_session', { sessionId, rows, cols, onData, onEvents });
   },
-  /** Starts a new shell if the session has exited (new nonce); otherwise attaches like startSession. */
+  /** Starts a new shell if the session has exited (new nonce); otherwise attaches like startSession. A running turn is stopped first and waited for (up to 5s); a turn that will not stop refuses the restart. */
   restartSession(sessionId: string, rows: number, cols: number, onData: Channel<ArrayBuffer>, onEvents: Channel<WireEvent>) {
     return invoke<StartResult>('restart_session', { sessionId, rows, cols, onData, onEvents });
   },

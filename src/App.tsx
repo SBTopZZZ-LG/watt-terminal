@@ -2207,11 +2207,11 @@ export default function App() {
     tab.focus();
   };
 
-  // Starts a new shell after the old one exited. The terminal is cleared first, so nothing from the old shell
-  // shows up in the new one; the queue, the transcript, the approval card and the agent-control flag publish only after
-  // the backend restart succeeds, so a refused restart hides nothing. Focus moves to the terminal when the new shell
-  // starts (see focusAfter). Any terminal can be restarted (the strip's menu restarts one that is not the active one);
-  // the bar restarts the active one (restartShell).
+  // Starts a new shell after the old one exited. The terminal reset finishes first, so the new shell's prompt cannot
+  // arrive before the reset and be wiped by it; the queue, the transcript, the approval card and the agent-control flag
+  // publish only after the backend restart succeeds, so a refused restart hides nothing. Focus moves to the terminal when
+  // the new shell starts (see focusAfter). Any terminal can be restarted (the strip's menu restarts one that is not the
+  // active one); the bar restarts the active one (restartShell).
   const restartTab = (target: TabController) => {
     const chat = chatIdRef.current;
     // Only an exited shell restarts: a live shell's menu item is disabled and unactivatable, so this is the backstop.
@@ -2222,12 +2222,12 @@ export default function App() {
       return;
     }
     target.setRestarting(true);
-    target.resetForNewSession();
     // The chat's own terminal: the same conversation goes on, so what was queued comes back into the input rather than
     // being dropped. Another chat's or an unassigned terminal has none of that in this chat.
     const owned = isOwnedByChat(target.getSnapshot().owner, chat);
     target
-      .restart()
+      .resetForNewSession()
+      .then(() => target.restart())
       .then(() => {
         if (owned) {
           returnQueued();
@@ -2237,8 +2237,18 @@ export default function App() {
         }
         target.resetAgentControl();
       })
-      .then(() => api.getStatus(chat, target.id))
-      .then((s) => applyStatusFor(s, target, chat))
+      .then(async () => {
+        // The new shell boots async: keep reading the status until it leaves `booting` (up to 5s), so a slow or lost
+        // startup event cannot leave the tab looking like it is still starting forever. Every read is applied.
+        for (let attempt = 0; ; attempt++) {
+          const s = await api.getStatus(chat, target.id);
+          applyStatusFor(s, target, chat);
+          if (s.state !== 'booting' || attempt >= 20) {
+            return;
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 250));
+        }
+      })
       .then(() => target.fitToContainer())
       .catch(reportError)
       // Still true until the status is applied, so a second click cannot land while the old exit state is shown.
