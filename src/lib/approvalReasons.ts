@@ -21,7 +21,7 @@ export const BYPASS_LABEL = 'bypass';
  */
 const ASK_CLAUSE: Record<Exclude<AskReasonCode, 'unintegrated_shell'>, string> = {
   manual_mode: 'manual approval is on, so every command waits for you.',
-  send_keys: 'approving lets the agent keep typing into that command until you type in the terminal.',
+  send_keys: 'approving lets the agent keep typing into that command until you type in that terminal.',
   gate_chars: 'the command has a character outside letters, digits, spaces and _-./:=@+, so your rules do not apply to it.',
   gate_path: 'the command does not start with a plain command name (a path, a VAR=value prefix or a leading -), so your rules do not apply to it.',
   gate_denylist: 'its first word is on the built-in list of commands that always need approval.',

@@ -1453,12 +1453,15 @@ fn skill_setup(app: &tauri::AppHandle, project_root: Option<PathBuf>) -> SkillSe
 fn state_provider(app: &tauri::AppHandle, index: Arc<skills::SkillIndex>) -> skills::tool::StateProvider {
     let settings = app.state::<SettingsState>().0.clone();
     let mcp = app.state::<McpState>().0.clone();
+    let persist = app.state::<PersistState>().0.clone();
     let config_dir = resolve_config_dir(app);
     let data_dir = resolve_data_dir(app);
     let home = home_dir();
     Arc::new(move || {
         let view = settings.as_ref().and_then(|s| s.view().ok());
         let mcp_status = mcp.as_ref().map(|m| m.status()).unwrap_or_default();
+        let new_tabs_visible_to_agent =
+            persist.as_ref().and_then(|p| p.ui.load().ok()).map(|s| s.new_tabs_visible_to_agent);
         skills::state::render(&skills::state::Input {
             settings: view.as_ref(),
             mcp: &mcp_status,
@@ -1468,6 +1471,7 @@ fn state_provider(app: &tauri::AppHandle, index: Arc<skills::SkillIndex>) -> ski
             config_dir: config_dir.as_deref(),
             data_dir: data_dir.as_deref(),
             home: home.as_deref(),
+            new_tabs_visible_to_agent,
         })
     })
 }

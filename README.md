@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/SBTopZZZ-LG/watt-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/SBTopZZZ-LG/watt-terminal/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-An experimental terminal for macOS and Windows 11 where you and an AI agent share one persistent shell session. You type commands as you always do. The agent sees the same session (commands, output, screen, working directory) and can run commands in it, with your approval. Built with Tauri v2, Rust, React and TypeScript, with xterm.js for rendering.
+An experimental terminal for macOS and Windows 11 where you and an AI agent share persistent shell sessions (tabs) grouped into chats. You type commands as you always do. The agent sees the tabs assigned to it (commands, output, screen, working directory) and can run commands in them, with your approval. Built with Tauri v2, Rust, React and TypeScript, with xterm.js for rendering.
 
 <p align="center">
   <img src="assets/screenshot.png" alt="Watt Terminal: a shell on the left and the agent panel on the right, with a todo list and context meter above the input bar">
@@ -18,13 +18,13 @@ An experimental terminal for macOS and Windows 11 where you and an AI agent shar
 
 ## What it does
 
-- **One shared shell.** A real `zsh -l` session on macOS, or PowerShell on Windows, started through an integration shim. Your own dotfiles are read, never edited. The agent reads the same command history, output and screen you do.
-- **Agent with guard rails.** Read tools are always allowed. `run_command` needs your approval unless a rule or the session's bypass toggle allows it, and only runs at an idle prompt with shell integration live. `send_keys` can type into a command the agent started, and password prompts are refused. Secrets in tool output are redacted before they reach the model.
+- **Shared shells in tabs and chats.** Real `zsh -l` sessions on macOS, or PowerShell on Windows, started through an integration shim: up to 20 terminal tabs grouped into chats. Your own dotfiles are read, never edited. Each chat sees only its assigned tabs, and new tabs stay private until you assign them. The agent reads the tabs it can see and names the terminal on each call; approval cards name the terminal too, and restart/close wait for an idle turn.
+- **Agent with guard rails.** Read tools are always allowed. `run_command` needs your approval unless a rule or the shell's bypass toggle allows it, and only runs at an idle prompt with shell integration live. `send_keys` can type into a command the agent started, and password prompts are refused. Secrets in tool output are redacted before they reach the model.
 - **Bring your own model.** Any OpenAI-compatible chat endpoint. Presets for OpenRouter and OpenCode Go, plus a custom endpoint. API keys live in the macOS Keychain or the Windows Credential Manager, not in the settings file.
 - **Context meter.** A live estimate of how much of the model's context window is used, broken down by system instructions, tools, your messages, attachments, assistant replies and tool output. When the window fills, the oldest tool output, document text and whole turns are trimmed from what is sent, newest first kept; your stored conversation is never rewritten.
 - **Attachments.** Drop or paste images and text files onto the agent bar. Click an image (in the bar or a sent message) to view it in an overlay: it is scaled to fit the window, with no zoom.
 - **Todo panel.** The agent keeps a todo list for multi-step work, pinned above the context meter.
-- **Reasoning.** The model's reasoning streams into a block in the agent panel, with a loader at the bottom while the agent works. Settings, Terminal, Reasoning sets it to collapsed, auto (open while thinking) or expanded. Reasoning is not kept after a reload.
+- **Reasoning.** The model's reasoning streams into a block in the agent panel, with a loader at the bottom while the agent works. Settings, Terminal, Reasoning sets it to collapsed, auto (open while thinking) or expanded. Reasoning is kept with the reply (redacted, transcript-only, never sent back), still there after a reload or a conversation switch.
 - **Redo on exit.** If a command the agent is working with exits while the agent is replying, the unsent reply is dropped and the agent is asked again, knowing the command finished (at most three redos a turn).
 - **Conversations are saved.** Browse past conversations in the history view and pick one back up.
 - **Terminal comforts.** Find (Cmd+F for the chat or the terminal, Cmd+Shift+F for the terminal), clear (Cmd+K), font zoom, a colour stripe per command showing its exit status, and a border that pulses while the agent works.
@@ -87,6 +87,12 @@ The table shows macOS keys. On Windows the in-app hints show Ctrl instead of Cmd
 
 The agent panel docks left or right.
 
+### Tabs and chats
+
+Up to 20 terminal tabs (`+` or Cmd/Ctrl+Shift+T to open; click or Ctrl+Tab / Ctrl+Shift+Tab to move; `×` or Cmd/Ctrl+Shift+W to close, never the last tab). The tab strip marks the terminals the shown chat can see with an ownership dot; a tab signal is orange while the agent needs an answer, blue when it finished, red on error (click the tab to mute it, or dismiss it from the tab menu). Right-click a tab to assign it to a chat, restart an exited shell, dismiss its signal, or close it. New tabs stay private until you assign them, unless **New terminals are visible to the agent** is on (Settings > Terminal). Restart works only on an exited shell; restart and close wait for the tab's chat turn to be idle.
+
+The **Chats** strip above the transcript appears with two or more chats. **New chat** starts another chat beside this one (it has no terminal until one is assigned, and its transcript says so). Each chat keeps its own transcript, conversation and terminals; switching chats keeps the other chat's work. A background approval or question raises a toast (click it to open) and an OS notification while Watt is unfocused. A page reload re-adopts the backend chats and tabs; an app restart starts clean with one main tab and one main chat. If an extra chat's transcript opens empty after a reload, reopen it from **Conversation history**.
+
 ### Slash commands
 
 The bar also takes slash commands. Local actions: `/help` (list commands), `/new` (new conversation, `/clear` too), `/stop` (stop the running turn), `/model` (open Settings, or `/model provider/model` to switch), `/export` (copy the conversation as Markdown), `/context` (show the context usage of the last model request), `/history` (open the History view), `/rename <title>` (rename the current conversation), `/btw <question>` (ask a side question about the conversation; the answer is shown once and never stored), `/compact` (summarize the conversation into a new one; the old one stays in history), `/fork` (copy the conversation into a new one and switch to it). Templates sent as a normal message: `/plan [task]`, `/review [focus]` and `/init [focus]` (inspect the project, then create or update `AGENTS.md` at the workspace root). Custom commands are Markdown files in `<workspace root>/.watt/commands` (project) or `<config dir>/commands` (global): the file stem is the name, an optional `---` frontmatter block holds `description:` and `argument-hint:`, and the body is the template with `$ARGUMENTS` and `$1`..`$9`. Built-ins win over customs; any other `/text` is sent to the agent unchanged. Commands never run shell. The workspace root's `AGENTS.md`, when present, is also loaded as project instructions at the start of each agent turn.
@@ -95,7 +101,7 @@ Typing `/` opens an autocomplete menu: ArrowUp/Down moves, Enter or Tab accepts,
 
 ## Approvals
 
-Approval mode is set in Settings, under **Approvals**. **Manual** (the default) asks before every `run_command` and the first `send_keys` into a command. **Regex rules** lets you allow or deny commands by pattern, with a built-in deny list and a cap on automatic approvals per turn. **Bypass** is a separate, session-only switch that resets when the app restarts. While it is on, the approval chip above the input turns orange and its tooltip says so. Under **When I deny a call**, **Keep working** (the default) lets the agent try another way after a denied call, and **Stop** ends the turn.
+Approval mode is set in Settings, under **Approvals**. **Manual** (the default) asks before every `run_command` and the first `send_keys` into a command. **Regex rules** lets you allow or deny commands by pattern, with a built-in deny list and a cap on automatic approvals per turn. **Bypass** is a separate, session-only switch that resets when the app restarts. While it is on, the approval chip above the input turns orange and its tooltip says so. It applies to the shell it was turned on in: commands in another shell still ask. Each approval card names the terminal the call runs in. Under **When I deny a call**, **Keep working** (the default) lets the agent try another way after a denied call, and **Stop** ends the turn.
 
 ## Configuration and data
 

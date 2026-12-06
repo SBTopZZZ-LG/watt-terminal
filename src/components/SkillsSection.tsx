@@ -96,7 +96,7 @@ export function SkillsSection({ view, loadError, loading, saving, saveError, onR
       <p className="settings-hint">
         A skill is a folder with a SKILL.md file. The model sees the skills and loads one with the skill tool when it fits the task. Folders
         starting with ~ are in your home folder, absolute paths are used as they are, and other relative paths are read from the folder of the
-        current terminal session. A folder that is not there yet is kept.
+        chat's default (first) terminal. A folder that is not there yet is kept.
       </p>
 
       {view !== null && (
@@ -439,7 +439,7 @@ export function FolderSheet({
       <ul className="settings-hint-list" id={`${uid}-hint`}>
         <li>~/... is in your home folder.</li>
         <li>An absolute path (C:\... or /...) is used as it is.</li>
-        <li>Any other relative path is read from the folder of the terminal session.</li>
+        <li>Any other relative path is read from the folder of the chat's default (first) terminal.</li>
         <li>A folder that is not there yet is kept.</li>
       </ul>
     </Sheet>

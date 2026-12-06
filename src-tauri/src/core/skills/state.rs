@@ -26,7 +26,8 @@ const MESSAGE_CHARS: usize = 160;
 const COMMAND_CHARS: usize = 64;
 
 /// What the snapshot is read from. `settings` is None when the settings cannot be read at all. `mcp` is the composer's status
-/// (`McpService::status`): it starts nothing and reads no secret.
+/// (`McpService::status`): it starts nothing and reads no secret. `new_tabs_visible_to_agent` is the UI-state setting
+/// (None when ui-state.json cannot be read).
 pub struct Input<'a> {
     pub settings: Option<&'a SettingsView>,
     pub mcp: &'a McpStatus,
@@ -36,6 +37,7 @@ pub struct Input<'a> {
     pub config_dir: Option<&'a Path>,
     pub data_dir: Option<&'a Path>,
     pub home: Option<&'a Path>,
+    pub new_tabs_visible_to_agent: Option<bool>,
 }
 
 /// The snapshot text (see the module doc). Deterministic for the same input.
@@ -55,6 +57,14 @@ pub fn render(input: &Input) -> String {
         ),
         Some(view) => settings_lines(&mut out, view, input.mcp, &redactor),
     }
+    out.push_str(&format!(
+        "New terminals are visible to the agent: {}\n",
+        match input.new_tabs_visible_to_agent {
+            Some(true) => "on".to_string(),
+            Some(false) => "off".to_string(),
+            None => "unknown (ui-state.json could not be read)".to_string(),
+        }
+    ));
     skill_lines(&mut out, input);
     cap_text(&out, STATE_LIMIT)
 }
@@ -459,6 +469,7 @@ mod tests {
             config_dir: Some(Path::new("C:/Users/someone/AppData/Roaming/watt")),
             data_dir: None,
             home: Some(Path::new("C:/Users/someone")),
+            new_tabs_visible_to_agent: Some(false),
         })
     }
 
@@ -491,6 +502,7 @@ mod tests {
         assert!(text.contains("- watt (built in): on; approval auto"), "{text}");
         assert!(text.contains("Configured folders: ~/my-skills"), "{text}");
         assert!(text.contains("Config folder: ~/AppData/Roaming/watt"), "{text}");
+        assert!(text.contains("New terminals are visible to the agent: off"), "{text}");
     }
 
     #[test]
@@ -513,8 +525,10 @@ mod tests {
             config_dir: None,
             data_dir: None,
             home: None,
+            new_tabs_visible_to_agent: None,
         });
         assert!(text.contains("settings.json: cannot be read"), "{text}");
+        assert!(text.contains("New terminals are visible to the agent: unknown (ui-state.json could not be read)"), "{text}");
         assert!(!text.contains("prov-one") && !text.contains("remote"), "{text}");
         assert!(text.contains("- watt (built in)"), "{text}");
     }

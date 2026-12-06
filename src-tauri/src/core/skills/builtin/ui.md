@@ -6,13 +6,15 @@ Text in curly quotes is exact UI text. Keyboard shortcuts are for Windows and Li
 - Settings: the “AI settings” dialog. Open it with Ctrl+, (Cmd+, on macOS), the gear button at the end of the status strip (it is labelled “AI settings”), or `/model` with no argument. Its tabs are “Models”, “Approvals”, “MCP”, “Skills”, “Limits”, “Terminal” and “About”.
 - Status strip: shows the provider and the model. It has the “Integrate this shell” button when the shell in front is not integrated yet.
 - Message box: “Message the agent”. Files are attached with the “Attach files” button.
-- Approval chip, above the message box: shows “manual” normally, or “bypass” when approve-all is on for this session. Shift+Tab flips it. It is never saved, so it ends with the session.
+- Approval chip, above the message box: shows “manual” normally, or “bypass” when approve-all is on for the shell in front. Shift+Tab flips it. It is never saved, so it ends with that shell.
 - MCP servers button: “MCP servers”, next to the attach button. It opens a panel with one switch per server.
 - Agent panel: its header has the “New conversation” icon button, the “Conversation history” button, and the “Agent panel position” group (Dock left and Dock right; the panel docks left or right only). “Show the agent panel” brings it back when it is hidden.
+- Chats: the “Chats” strip above the transcript, shown with two or more chats. Each pill names its chat (Chat 1, Chat 2, …) and shows a dot for “working”, “needs approval” or “has a question”. The shown chat is marked; Arrow keys, Home and End move between pills. The “×” closes a chat (“Stop its turn first” while it runs; “The last chat cannot be closed.” for the last one). “New chat” starts another chat beside this one: it has no terminal until one is assigned, and its transcript says “No terminal is visible to this chat.”
+- Terminal tabs: the “Terminals” strip above the terminals. A dot marks a terminal the shown chat can see. A hollow dot marks another chat's terminal (its tooltip names the chat). “New terminal” (“+” at the end of the strip) makes a terminal; at 20 tabs it is disabled. The “×” on a tab has the tooltip “Close terminal”. A shell that exited shows “ended”.
 - Find in chat: “Find in chat” (Ctrl+F while focus is in the agent panel). Find in the terminal: “Find in terminal” (Ctrl+F in the terminal, or Ctrl+Shift+F at any time).
 - Todo list: the “Todo list” panel, from todo_write.
 - Context meter: opens the “Context breakdown” panel.
-- Slash commands typed in the message box: /help lists them with the custom commands. Built in: /new, /stop, /model, /export, /context, /history, /rename, /btw, /compact, /fork, /plan, /review, /init.
+- Slash commands typed in the message box: /help lists them with the custom commands. Built in: /new, /stop, /model, /export, /context, /history, /rename, /btw, /compact, /fork, /plan, /review, /init. There are no slash commands for terminals or chats: use the tab strip, the tab menu and the chat strip.
 
 ## Turn an MCP server on or off
 1. Quickest: click “MCP servers” next to the attach button. Each server row has a switch labelled with the server's name. Its tooltip says “The agent can use this server” when on, and “Hidden from the agent” when off. The change takes effect on the agent's next step.
@@ -42,12 +44,14 @@ Settings, then “Approvals”:
 - “Let the agent integrate shells without asking” is off by default.
 - Save with “Save approvals”.
 Approve-all is the approval chip above (manual or bypass). Cards ask with “Approve” and “Deny” buttons.
+An approval card names the terminal it is for (a `Terminal 1 · title` form). Approve-all applies to the shell it was turned on in: another shell's commands still ask (see “Remote shells”).
 
 ## Skills
 Settings, then “Skills”:
 - “Skill folders”: “Add folder” opens the sheet “Add skill folder”, where “Browse…” opens a folder picker. Each row has “Edit” and “Remove”; “Reset to defaults” restores the default folders. The “watt config” folder is locked.
 - “Loading a skill”: “Ask first” shows a card before a skill loads the first time in a turn. “Don't ask” loads it with no card. Each skill row has its own select (“Global default”, “Ask first”, “Don't ask”), and its “Use” checkbox switches it off.
 - The built-in “watt” skill is listed with the tag “Built in”. It has no switch and no select: “Always available”.
+- Relative skill folders are read from the folder of the chat's default (first) terminal, not the terminal named on a call.
 - “Warnings” at the bottom lists skills that were skipped, and why.
 
 ## Limits
@@ -57,27 +61,38 @@ Settings, then “Limits”: “Model calls per turn”, “Polling calls per tu
 Settings, then “Terminal”:
 - “Hide command separators and agent labels in the terminal” (a checkbox).
 - “Queued messages”: “Send them together, at the agent's next step (default)” or “Send them one at a time, one per step”. A message typed while the agent works goes in at its next step; one it does not take is sent when the turn ends.
+- “New terminals are visible to the agent” (a checkbox): “Off: a new tab is private to you until you assign it. On: new tabs join the current chat automatically.” Applies at once, saved in UI state, not in settings.json.
 - “Reasoning”, under “How reasoning blocks show in the agent”: “Collapsed”, “Auto” or “Expanded”. A reasoning block shows as “Thinking”, then “Thought for” the seconds. Reasoning is kept with the reply: it is still there after a reload or after switching conversation. The model never sees it.
 - “Suggested prompts”: “Suggest follow-up prompts after each reply”.
 - “Notifications”: notify when the agent is done or needs the user while Watt is in the background.
 - “Developer”: “Enable the layout inspector”.
 
 ## Conversations
-- New conversation: the “New conversation” icon in the agent panel header. The old one stays in “Conversation history”.
+- New conversation: the “New conversation” icon in the agent panel header. It starts a new conversation in the shown chat; the old one stays in “Conversation history”.
+- New chat (“New chat” in the transcript header) is different: another chat beside this one, each with its own transcript, conversation and terminals. Switching chats keeps the other chat's work. A background approval or question raises an “Approval needed” or “Question waiting” toast (click it to open), and an OS notification while Watt is unfocused. A chat with a running turn cannot close (“Stop its turn first”); the last chat cannot close (“The last chat cannot be closed.”).
+- A page reload re-adopts the backend chats and tabs. An app restart starts clean, with one main tab and one main chat. After a reload, an extra chat whose transcript was never loaded opens empty until it is reopened from “Conversation history”.
 - `/fork` copies the conversation to a new one and switches to it. `/compact` summarizes it into a new one; the old one stays in history. `/btw <question>` asks a side question that is not stored.
 
-## Terminal and chat menus
+## Terminals and chats
+- Up to 20 tabs. “+” or Ctrl+Shift+T (Cmd on macOS) opens one; click a tab or press Ctrl+Tab / Ctrl+Shift+Tab to move between tabs; “×” or Ctrl+Shift+W (Cmd on macOS) closes one, never the last tab (“The last terminal cannot be closed.”). A new tab is private to the user until assigned, unless “New terminals are visible to the agent” is on.
+- Right-click a tab for its menu: “Make visible to agent” (or “Move to this chat” for another chat's terminal, “Hide from agent” for a visible one), then “Restart” (only for an exited shell; disabled for a live one), “Dismiss signal” (only with a signal), then “Close” (disabled for the last tab). Restart and close are refused while the tab's chat turn is busy.
+- A tab signal is orange attention (“needs your answer”), blue idle (“agent finished”) or red error (“agent error”, a failed tool call). Clicking the tab mutes attention; “Dismiss signal” clears it. Signals also clear when the chat answers, on a tool result, at turn end, and on owner change, restart or close.
+- The tabs a chat sees are that chat's terminals only. Each chat has its own transcript, conversation and terminals; images and skills follow the shown chat. The shell tools and the six file tools take a `terminal` argument naming the terminal; the default is the chat's first terminal. Each file call reads or writes in the named terminal's project folder, but project instructions, skills, environment notes and the saved working directory still come from the default terminal. File results are not tagged with a terminal.
+
+## Terminal, chat and tab menus
 - Right-click in the terminal: “Copy”, “Paste”, “Select all”, “Find in terminal”, and “Clear terminal” at the prompt when the agent is idle.
 - Right-click in the chat: “Copy”, “Copy message”, “Select all” and “Find in chat”.
+- Right-click a terminal tab: the assignment (“Make visible to agent” / “Move to this chat” / “Hide from agent”), “Restart” (only for an exited shell), “Dismiss signal” (only with a signal), and “Close” (not the last tab).
 
 ## Shortcuts
 - Ctrl+, (Cmd+,): open “AI settings”.
 - Ctrl+F: find in the focus zone (the chat when focus is in the agent panel, else the terminal). Ctrl+Shift+F: find in the terminal.
 - Ctrl+= , Ctrl+- and Ctrl+0: zoom in, out and reset.
 - Shift+Tab in the message box: flip approve-all.
+- Ctrl+Shift+T: new terminal (never past 20). Ctrl+Shift+W: close the active terminal (never the last one). Ctrl+Tab / Ctrl+Shift+Tab: next / previous terminal. In the chat strip, Arrow keys, Home and End move between chats.
 
 ## Attachments and images
 Image thumbnails, in the message box and in sent messages, open a full-size view. Close it with the “Close image” button, Esc, or a click outside the image. If the file is gone the view says “Full image unavailable.” Text-file chips do not open anything.
 
 ## Where the config lives
-The `Config folder` and `Data folder` lines of `state` give the paths. Settings are in settings.json in the config folder. You cannot read that file: ask the user to open Settings to see or change it.
+The `Config folder` and `Data folder` lines of `state` give the paths. Settings are in settings.json in the config folder. You cannot read that file: ask the user to open Settings to see or change it. `state` also says whether “New terminals are visible to the agent”. It does not list the tabs or the chats: use `list_terminals` for the terminals this chat can see.
