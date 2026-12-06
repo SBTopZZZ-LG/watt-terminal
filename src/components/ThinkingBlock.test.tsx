@@ -18,11 +18,11 @@ function html(item: ThinkingItem, mode: ThinkingMode): string {
 }
 
 describe('ThinkingBlock', () => {
-  it('auto while streaming: open, with the spinner and Thinking', () => {
+  it('auto while streaming: open, with the static Reasoning label and no spinner', () => {
     const out = html(streaming, 'auto');
     expect(out).toContain('aria-expanded="true"');
-    expect(out).toContain('braille-spinner');
-    expect(out).toContain('Thinking…');
+    expect(out).not.toContain('braille-spinner');
+    expect(out).toContain('Reasoning');
     expect(out).not.toContain('inert');
   });
 
@@ -32,11 +32,12 @@ describe('ThinkingBlock', () => {
     expect(out).not.toContain('<b>');
   });
 
-  it('collapsed while streaming: closed and inert, but the spinner still shows', () => {
+  it('collapsed while streaming: closed and inert, with Reasoning and no spinner', () => {
     const out = html(streaming, 'collapsed');
     expect(out).toContain('aria-expanded="false"');
     expect(out).toContain('inert=""');
-    expect(out).toContain('braille-spinner');
+    expect(out).toContain('Reasoning');
+    expect(out).not.toContain('braille-spinner');
   });
 
   it('after the reasoning ends: the duration label and no spinner', () => {

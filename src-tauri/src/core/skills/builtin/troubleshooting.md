@@ -10,7 +10,7 @@ The error means no tool with that name is offered to you right now. It can be a 
 - `needs_auth`: the server needs a sign-in. The message says how. After it, “Restart”.
 - Not listed in `state` at all: the server was removed, or the tool has another name. Do not guess names.
 - The tool is set to “Never (hide tools)”: the user changes that server's approval, or that tool's, in Settings, “MCP”.
-If the tool is a built-in one that is missing, the shell may have exited. Then the user clicks “Start new session” in the message box.
+If the tool is a built-in one that is missing, the shell may have exited. Then the user restarts that tab from its tab menu (“Restart” is offered only for an exited shell), or clicks “Start new session” in the message box.
 
 ## An approval was denied, or a call was refused
 - Denied by the user: with “Stop” the turn ends; with “Keep working” you get an error for that call and carry on. Do not retry the same command.
@@ -26,6 +26,24 @@ If the tool is a built-in one that is missing, the shell may have exited. Then t
 
 ## settings.json is broken
 `state` says `settings.json: broken`, or that Watt runs on the last working copy. The file is not used as it is saved, and the MCP servers and skill folders may not be what the user expects. Tell the user to open Settings (“AI settings”): it shows the reason and the recovery actions. Do not try to repair settings.json yourself, and do not ask the user to paste its contents.
+
+## The chat has no terminal
+Its transcript says “No terminal is visible to this chat.” Assign one with “Make visible to agent” or “Move to this chat” from a terminal tab's menu, or open a new tab. `list_terminals` shows the terminals this chat can see.
+
+## A new tab is not visible to the agent
+New tabs are private by default. Assign the tab from its menu, or turn on “New terminals are visible to the agent” in Settings, “Terminal”.
+
+## The wrong project folder is used
+The file tools use the `terminal` argument (the default is the chat's first terminal). Project instructions, skills, environment notes and the saved working directory always come from the default terminal. Use `list_terminals` and name the terminal on each call.
+
+## A chat is missing after a reload
+A page reload keeps the backend chats. If an extra chat's transcript opens empty, reopen it from “Conversation history”. An app restart starts clean, with one main tab and one main chat.
+
+## Restart or close is refused
+The tab's chat turn is busy, the shell is still live (“Restart” is only for an exited shell), or it is the last tab or the last chat (“The last terminal cannot be closed.”, “The last chat cannot be closed.”).
+
+## A tab signal will not go away
+Orange is attention (“needs your answer”), blue is idle (“agent finished”), red is error (“agent error”, a failed tool call). Tell the user to click the tab (it mutes attention) or to use “Dismiss signal” from the tab's menu.
 
 ## A reply was redone
 The chat shows “Command finished: redoing the reply.” when a command you were using finished while you were replying. This is normal: the reply is written again with the command's result. It is not an error. An idle agent is not woken when a command exits. At most three redos happen in one turn.

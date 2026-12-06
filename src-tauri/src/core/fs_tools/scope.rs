@@ -21,7 +21,7 @@ const KEY_EXTENSIONS: [&str; 2] = [".pem", ".key"];
 /// The longest path echoed in an error message.
 const ECHO_LIMIT: usize = 200;
 
-/// The folder the file tools are confined to. Built once per turn (lib.rs) from the session's local directory.
+/// The folder one file tool call is confined to. Built per call (lib.rs) from the named terminal's local directory.
 #[derive(Debug, Clone)]
 pub struct Scope {
     /// The project root, or the local directory when there is no project root.

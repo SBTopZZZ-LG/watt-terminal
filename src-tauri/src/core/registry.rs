@@ -46,6 +46,18 @@ impl<T> Registry<T> {
         if hit { items.remove(id) } else { None }
     }
 
+    /// Registers `item` under `id` only when `id` is absent, and returns what is registered after the call: the
+    /// existing item when one was already there, else `item`. The check and the insert happen under one lock, so a
+    /// failed spawn can put a removed tab back without dropping a concurrent replacement.
+    pub fn insert_if_absent(&self, id: &str, item: Arc<T>) -> Arc<T> {
+        let mut items = self.lock();
+        if let Some(existing) = items.get(id) {
+            return existing.clone();
+        }
+        items.insert(id.to_string(), item.clone());
+        item
+    }
+
     /// Removes every item (app shutdown).
     pub fn take_all(&self) -> Vec<Arc<T>> {
         self.lock().drain().map(|(_, item)| item).collect()
@@ -74,6 +86,19 @@ mod tests {
         assert_eq!(reg.remove_if("a", |v| *v == 1).map(|v| *v), Some(1));
         assert!(reg.get("a").is_none());
         assert!(reg.remove_if("a", |_| true).is_none(), "a missing id removes nothing");
+    }
+
+    #[test]
+    fn insert_if_absent_registers_only_when_absent() {
+        let reg: Registry<u32> = Registry::new();
+        let first: Arc<u32> = Arc::new(1);
+        assert!(Arc::ptr_eq(&reg.insert_if_absent("a", first.clone()), &first), "an absent id takes the item");
+        let second: Arc<u32> = Arc::new(2);
+        assert!(
+            Arc::ptr_eq(&reg.insert_if_absent("a", second), &first),
+            "a present id keeps the existing item"
+        );
+        assert_eq!(reg.get("a").map(|v| *v), Some(1), "a refused insert changes nothing");
     }
 
     #[test]

@@ -4,7 +4,7 @@ import { EMPTY_TRANSCRIPT, transcriptReducer } from '../lib/transcript';
 import type { TranscriptAction } from '../lib/transcript';
 import { JumpToLatest, Transcript } from './Transcript';
 
-function render(actions: TranscriptAction[]): string {
+function render(actions: TranscriptAction[], hasTerminal = true): string {
   const t = actions.reduce(transcriptReducer, EMPTY_TRANSCRIPT);
   return renderToStaticMarkup(
     <Transcript
@@ -16,6 +16,7 @@ function render(actions: TranscriptAction[]): string {
       onApprove={() => {}}
       onAnswerQuestions={() => {}}
       onNewConversation={() => {}}
+      hasTerminal={hasTerminal}
     />,
   );
 }
@@ -426,6 +427,31 @@ describe('Transcript: the trim note', () => {
     const html = render([{ type: 'user_sent', clientId: 1, text: 'hi' }, usage(false)]);
     expect(html).not.toContain('notice');
     expect(html).not.toContain('context-meter');
+  });
+});
+
+describe('Transcript: the no-terminal hint', () => {
+  const HINT = 'No terminal is visible to this chat.';
+
+  it('shows the hint on an empty chat with no terminal', () => {
+    const html = render([], false);
+    expect(html).toContain('class="empty"');
+    expect(html).toContain(HINT);
+    expect(html).toContain('class="empty-hint"');
+  });
+
+  it('shows no hint on an empty chat with a terminal', () => {
+    const html = render([]);
+    expect(html).toContain('class="empty"');
+    expect(html).not.toContain(HINT);
+    expect(html).not.toContain('empty-hint');
+  });
+
+  it('shows no hint once the chat has messages, even with no terminal', () => {
+    const html = render([{ type: 'user_sent', clientId: 1, text: 'hello' }], false);
+    expect(html).toContain('hello');
+    expect(html).not.toContain('class="empty"');
+    expect(html).not.toContain(HINT);
   });
 });
 

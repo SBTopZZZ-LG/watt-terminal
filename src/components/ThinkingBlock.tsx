@@ -4,7 +4,6 @@ import { isAtBottom } from '../lib/stickScroll';
 import type { TranscriptItem } from '../lib/transcript';
 import { DEFAULT_THINKING_MODE, thinkingOpen, thoughtLabel } from '../lib/thinking';
 import type { ThinkingMode } from '../lib/types';
-import { BrailleSpinner } from './BrailleSpinner';
 
 type ThinkingItem = Extract<TranscriptItem, { kind: 'thinking' }>;
 
@@ -48,13 +47,7 @@ export function ThinkingBlock({ item }: { item: ThinkingItem }) {
         aria-controls={bodyId}
         onClick={() => setManual({ mode, open: !open })}
       >
-        {item.streaming ? (
-          <>
-            <BrailleSpinner /> Thinking…
-          </>
-        ) : (
-          thoughtLabel(item.startedAt, item.endedAt)
-        )}
+        {item.streaming ? 'Reasoning' : thoughtLabel(item.startedAt, item.endedAt)}
       </button>
       <div className="thinking-collapse" id={bodyId} inert={!open}>
         <div className="thinking-clip">
