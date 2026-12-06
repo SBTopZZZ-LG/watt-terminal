@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Ref } from 'react';
 import { isClipped, placement, resolveTip, showDelay } from '../lib/tooltip';
+import { isStreamingScroll } from '../lib/streamingScroll';
 import type { Placement } from '../lib/tooltip';
 
 /** The id of the one tip. An anchor's aria-describedby points here while its tip shows. */
@@ -148,7 +149,12 @@ export function Tooltip() {
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('focusout', onFocusOut);
     document.addEventListener('mousedown', hide);
-    document.addEventListener('scroll', hide, { capture: true, passive: true });
+    const onScroll = (e: Event) => {
+      if (!isStreamingScroll(e.target)) {
+        hide();
+      }
+    };
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
     document.addEventListener('keydown', onKeyDown);
     window.addEventListener('blur', hide);
     window.addEventListener('resize', hide);
@@ -158,7 +164,7 @@ export function Tooltip() {
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', onFocusOut);
       document.removeEventListener('mousedown', hide);
-      document.removeEventListener('scroll', hide, { capture: true });
+      document.removeEventListener('scroll', onScroll, { capture: true });
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('blur', hide);
       window.removeEventListener('resize', hide);

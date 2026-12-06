@@ -8,6 +8,7 @@ import type { MenuItem } from '../lib/contextMenu';
 import { fieldSelectedText, resolveMenu } from '../lib/contextMenuDom';
 import type { MenuSnapshot, TabFacts, TerminalFacts, TextField } from '../lib/contextMenuDom';
 import { effectiveState } from '../lib/inputState';
+import { isStreamingScroll } from '../lib/streamingScroll';
 import { reportError, tabs } from '../lib/tabManager';
 import { isOwnedByChat } from '../lib/tabStrip';
 import { selectContentsOf } from '../lib/selectAll';
@@ -426,12 +427,17 @@ export function ContextMenu(props: ContextMenuProps) {
       }
     };
     document.addEventListener('mousedown', onMouseDown, true);
-    document.addEventListener('scroll', dismissRestoring, { capture: true, passive: true });
+    const onScroll = (e: Event) => {
+      if (!isStreamingScroll(e.target)) {
+        dismissRestoring();
+      }
+    };
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
     window.addEventListener('blur', dismissRestoring);
     window.addEventListener('resize', dismissRestoring);
     return () => {
       document.removeEventListener('mousedown', onMouseDown, true);
-      document.removeEventListener('scroll', dismissRestoring, { capture: true });
+      document.removeEventListener('scroll', onScroll, { capture: true });
       window.removeEventListener('blur', dismissRestoring);
       window.removeEventListener('resize', dismissRestoring);
     };
