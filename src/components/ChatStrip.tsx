@@ -54,6 +54,25 @@ export function ChatStrip({ chats, activeId, onSelect, onClose }: ChatStripProps
     scroller.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [activeId]);
 
+  // The scroller itself resizes (panel divider): keep the shown chat in view.
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const scroll = (el: HTMLElement | null) => {
+      el?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    };
+    const ro = new ResizeObserver(() => scroll(scroller.current));
+    if (scroller.current !== null) {
+      ro.observe(scroller.current);
+    }
+    const active = scroller.current?.querySelector<HTMLElement>('[aria-selected="true"]') ?? null;
+    if (active !== null) {
+      ro.observe(active);
+    }
+    return () => ro.disconnect();
+  }, [activeId]);
+
   const onWheel = (e: WheelEvent<HTMLDivElement>) => {
     if (scroller.current !== null && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
       scroller.current.scrollLeft += e.deltaY;
