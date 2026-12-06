@@ -62,7 +62,7 @@ Settings, then “Terminal”:
 - “Hide command separators and agent labels in the terminal” (a checkbox).
 - “Queued messages”: “Send them together, at the agent's next step (default)” or “Send them one at a time, one per step”. A message typed while the agent works goes in at its next step; one it does not take is sent when the turn ends.
 - “New terminals are visible to the agent” (a checkbox): “Off: a new tab is private to you until you assign it. On: new tabs join the current chat automatically.” Applies at once, saved in UI state, not in settings.json.
-- “Reasoning”, under “How reasoning blocks show in the agent”: “Collapsed”, “Auto” or “Expanded”. A reasoning block shows as “Thinking”, then “Thought for” the seconds. Reasoning is kept with the reply: it is still there after a reload or after switching conversation. The model never sees it.
+- “Reasoning”, under “How reasoning blocks show in the agent”: “Collapsed”, “Auto” or “Expanded”. A reasoning block's header reads “Reasoning” while it streams, then “Thought for” the seconds; the activity line under the reply reads “Thinking” while the agent is thinking. Reasoning is kept with the reply: it is still there after a reload or after switching conversation. The model never sees it.
 - “Suggested prompts”: “Suggest follow-up prompts after each reply”.
 - “Notifications”: notify when the agent is done or needs the user while Watt is in the background.
 - “Developer”: “Enable the layout inspector”.

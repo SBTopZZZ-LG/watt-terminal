@@ -27,13 +27,14 @@ describe('Transcript: reasoning and the activity line', () => {
   it('a streamed reasoning block shows in the body', () => {
     const out = render([thinking(true), reasoning('Checking the cwd')], true);
     expect(out).toContain('Checking the cwd');
-    expect(out).toContain('Thinking…');
+    expect(out).toContain('Reasoning');
   });
 
   it('the activity line is shown only while busy', () => {
     const busy = render([thinking(true)], true);
     expect(busy).toMatch(/class="agent-activity-row" role="status"/);
     expect(busy).toContain('<span>Thinking</span>');
+    expect(busy).toContain('braille-spinner');
     expect(render([], false)).not.toContain('agent-activity');
   });
 

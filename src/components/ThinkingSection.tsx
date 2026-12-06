@@ -36,7 +36,7 @@ export function ThinkingSection({ thinkingMode, onThinkingModeChange }: Thinking
           </label>
         ))}
       </fieldset>
-      <span className="settings-hint">Applies at once. Reasoning is shown while it streams and is not kept after a reload.</span>
+      <span className="settings-hint">Applies at once. Reasoning is shown while it streams and is kept with the reply for the transcript; the model never sees it.</span>
     </section>
   );
 }
