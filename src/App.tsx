@@ -40,7 +40,7 @@ import { borderActive, borderLevel } from './lib/agentControl';
 import type { BorderLevel } from './lib/agentControl';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, transcriptReducer } from './lib/transcript';
 import type { TranscriptItem } from './lib/transcript';
-import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, reduceBackgroundEvent } from './lib/chats';
+import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, reduceBackgroundEvent, restoredChats } from './lib/chats';
 import type { ChatRecord } from './lib/chats';
 import { chatBodyShown, loadPanelLayout, panelReducer, panelView, savePanelLayout } from './lib/panelLayout';
 import type { Container, PanelAction } from './lib/panelLayout';
@@ -840,18 +840,44 @@ export default function App() {
 
     const unsubscribe = tabs.subscribeChat(onMessage);
     const unsubscribeTabs = tabs.subscribeTabEvents(handleTabEvent);
-    // Reads the backend's terminals and connects them (see TabManager.start). The status is the active terminal's.
-    tabs
-      .start()
-      .then((status) => {
+    // A webview reload (the crash fallback, or WebView2 recovering the renderer) keeps the backend's chats, while a cold
+    // start has none. Re-adopt them before the terminals connect: the strip comes back, each chat's channel re-attaches
+    // (so its events are not dropped) and its terminals keep the right owner. An extra chat's transcript is not replayed
+    // here; its conversation stays the backend's live one. Errors are ignored: main still starts below.
+    void (async () => {
+      try {
+        const restored = restoredChats(await api.listChats());
+        if (restored.order.length > 0) {
+          for (const [id, record] of restored.records) {
+            if (!chatRecords.current.has(id)) {
+              chatRecords.current.set(id, record);
+            }
+          }
+          // A chat made while this read was in flight is kept after the restored ones.
+          setChatOrder((order) => [...restored.order, ...order.filter((id) => !restored.order.includes(id))]);
+          setLiveIds((ids) => [...restored.order, ...ids.filter((id) => !restored.order.includes(id))]);
+          bumpChats();
+          // main attaches with the first terminal; every other chat attaches now, before the tabs connect.
+          await Promise.all(
+            restored.order.filter((id) => id !== CHAT_ID).map((id) => tabs.ensureChatAttached(id).catch(reportError)),
+          );
+        }
+      } catch {
+        // No chats to restore: a cold start, or the backend is not up yet. main still starts below.
+      }
+      // Reads the backend's terminals and connects them (see TabManager.start). The status is the active terminal's.
+      try {
+        const status = await tabs.start();
         const active = tabs.active;
         if (status !== null && active !== null) {
           applyStatus(status, active);
           void restoreLast(status);
         }
-      })
-      .then(() => tabs.active?.fitToContainer())
-      .catch(reportError);
+        await tabs.active?.fitToContainer();
+      } catch (e) {
+        reportError(e);
+      }
+    })();
     return () => {
       unsubscribe();
       unsubscribeTabs();

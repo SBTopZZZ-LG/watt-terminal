@@ -11,6 +11,7 @@ import { neighbourAfterClose } from './tabStrip';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, isBusy, transcriptReducer } from './transcript';
 import type { Transcript } from './transcript';
 import type { WireEvent } from './types';
+import type { ChatInfo } from './types';
 
 /**
  * What one chat keeps while another one is shown: its transcript, its conversation, its queued messages, a question or an
@@ -180,4 +181,39 @@ export function chatCloseRefusal(label: string, s: { count: number; busy: boolea
     return `${label} is busy. Stop its turn first, then close it.`;
   }
   return null;
+}
+
+/** One chat a reloaded page re-adopts: its id and the backend's live conversation id. */
+export type RestoredChat = Pick<ChatInfo, 'id' | 'conversation_id'>;
+
+/**
+ * The order a reloaded page shows the backend's chats in: main first when live, then cN by their number (creation
+ * order), then any other ids in the order given. The backend lists chats by id text, where c10 sorts before c2.
+ */
+export function restoredChatOrder(ids: readonly string[]): string[] {
+  const rest = ids.filter((id) => id !== 'main');
+  const numbered: Array<{ id: string; n: number }> = [];
+  const others: string[] = [];
+  for (const id of rest) {
+    const m = /^c(\d+)$/.exec(id);
+    if (m !== null) {
+      numbered.push({ id, n: Number(m[1]) });
+    } else {
+      others.push(id);
+    }
+  }
+  // Array.prototype.sort is stable: equal keys keep their input order.
+  numbered.sort((a, b) => a.n - b.n);
+  const ordered = [...numbered.map((e) => e.id), ...others];
+  return ids.includes('main') ? ['main', ...ordered] : ordered;
+}
+
+/** The order and the seeded records a reloaded page takes from the backend's list_chats (see restoredChatOrder). */
+export function restoredChats(infos: readonly RestoredChat[]): { order: string[]; records: Map<string, ChatRecord> } {
+  const order = restoredChatOrder(infos.map((i) => i.id));
+  const records = new Map<string, ChatRecord>();
+  for (const info of infos) {
+    records.set(info.id, { ...emptyRecord(), conversationId: info.conversation_id });
+  }
+  return { order, records };
 }

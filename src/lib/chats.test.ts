@@ -11,6 +11,8 @@ import {
   emptyRecord,
   nextActiveAfterClose,
   reduceBackgroundEvent,
+  restoredChatOrder,
+  restoredChats,
 } from './chats';
 import type { ChatRecord } from './chats';
 import { transcriptReducer } from './transcript';
@@ -190,5 +192,41 @@ describe('chatCloseRefusal', () => {
 
   it('allows an idle chat when others exist', () => {
     expect(chatCloseRefusal('Chat 2', { count: 2, busy: false })).toBeNull();
+  });
+});
+
+describe('restoredChatOrder', () => {
+  it('puts main first, then cN by number', () => {
+    expect(restoredChatOrder(['c10', 'main', 'c2', 'c1'])).toEqual(['main', 'c1', 'c2', 'c10']);
+  });
+
+  it('handles the small cases', () => {
+    expect(restoredChatOrder(['c2', 'main'])).toEqual(['main', 'c2']);
+    expect(restoredChatOrder([])).toEqual([]);
+    expect(restoredChatOrder(['main'])).toEqual(['main']);
+  });
+
+  it('keeps non-cN ids after the numbered ones in input order', () => {
+    expect(restoredChatOrder(['x', 'c1', 'main', 'y'])).toEqual(['main', 'c1', 'x', 'y']);
+  });
+});
+
+describe('restoredChats', () => {
+  it('seeds nothing from an empty list', () => {
+    const { order, records } = restoredChats([]);
+    expect(order).toEqual([]);
+    expect(records.size).toBe(0);
+  });
+
+  it('orders the chats and seeds each record with the live conversation id', () => {
+    const { order, records } = restoredChats([
+      { id: 'c10', conversation_id: 'ses_ten' },
+      { id: 'main', conversation_id: 'ses_main' },
+      { id: 'c2', conversation_id: 'ses_two' },
+    ]);
+    expect(order).toEqual(['main', 'c2', 'c10']);
+    expect(records.get('c2')!.conversationId).toBe('ses_two');
+    expect(records.get('c2')!.transcript.items).toEqual([]);
+    expect(records.get('main')!.conversationId).toBe('ses_main');
   });
 });
