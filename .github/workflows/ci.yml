@@ -142,3 +142,120 @@ jobs:
 
       - name: Docker image build, clippy and cargo test
         run: node scripts/test-all.mjs --docker --only=docker-build,docker-test
+
+  # Release pipeline. Runs only on pushes to main, after all checks pass.
+  # package.json is the version source; tauri.conf.json and Cargo.toml must match.
+  # When the v<version> tag already exists the build is skipped.
+  version:
+    needs: [frontend, backend, linux-docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version and tag
+        id: check
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          TAURI_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          CARGO_VERSION="$(grep '^version = ' src-tauri/Cargo.toml | head -n 1 | sed 's/^version = "\(.*\)"$/\1/')"
+          if [ "$VERSION" != "$TAURI_VERSION" ] || [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "Version mismatch: package.json $VERSION, tauri.conf.json $TAURI_VERSION, Cargo.toml $CARGO_VERSION"
+            exit 1
+          fi
+          TAG="v$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            SHOULD_BUILD=false
+          else
+            SHOULD_BUILD=true
+          fi
+          echo "version=$VERSION" >>"$GITHUB_OUTPUT"
+          echo "tag=$TAG" >>"$GITHUB_OUTPUT"
+          echo "should_build=$SHOULD_BUILD" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    if: needs.version.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            args: --target universal-apple-darwin --bundles app,dmg
+          - os: windows-latest
+            args: --bundles nsis
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - run: npm ci
+
+      - name: Build with Tauri Action
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: ${{ matrix.args }}
+          uploadWorkflowArtifacts: true
+          uploadUpdaterJson: false
+
+  release:
+    needs: [version, build]
+    if: needs.version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Release notes
+        run: bash scripts/release-notes.sh "${{ needs.version.outputs.tag }}" "${{ needs.version.outputs.version }}" > release-notes.md
+
+      - name: Tag and create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.version.outputs.tag }}"
+          VERSION="${{ needs.version.outputs.version }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists, skipping release."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Watt $VERSION"
+          git push origin "$TAG"
+          FILES="$(find artifacts -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' \) | sort)"
+          if [ -z "$FILES" ]; then
+            echo "No dmg/exe/msi files found under artifacts/"
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          gh release create "$TAG" --title "Watt $VERSION" --notes-file release-notes.md --latest $FILES

@@ -159,6 +159,10 @@ The Rust integration tests spawn real `zsh -l` sessions through your own startup
 
 CI (`.github/workflows/ci.yml`) runs the frontend checks and the Rust clippy and tests on macOS, Windows and Ubuntu, plus the Docker Linux run. Platform UI (the WebView, native menu, installers, Keychain) is not covered by CI and stays manual.
 
+### Releases
+
+Releases are built by CI on every push to `main`, after the frontend, backend and Docker checks pass. The `version` job reads the version from `package.json` and fails if `src-tauri/tauri.conf.json` or `src-tauri/Cargo.toml` disagree, so keep the three in sync when bumping. If the tag `v<version>` already exists the build is skipped; otherwise CI builds a macOS universal DMG (the `.app` is inside it) and a Windows NSIS installer (`--bundles nsis`) on GitHub runners, then the `release` job tags the commit and creates the GitHub Release titled `Watt <version>`, with the commits since the previous tag (`scripts/release-notes.sh`) as the notes and the DMG and NSIS EXE files attached (MSI only if produced). The local `app:build`/`app:release` scripts above remain for manual builds. Current version is 0.1.0; versions stay 0.x (no v1 yet). No signing/notarisation beyond ad hoc, no updater, no Linux artifacts.
+
 ## Known limitations
 
 - The local shell is `zsh -l` on macOS. On Windows it is PowerShell: `pwsh.exe` from the first absolute PATH entry that has it, else Windows PowerShell (`powershell.exe` under `%SystemRoot%`).

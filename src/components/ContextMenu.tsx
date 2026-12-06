@@ -415,7 +415,7 @@ export function ContextMenu(props: ContextMenuProps) {
     // The listeners read the latest props and open state through refs, so they are registered once.
   }, []);
 
-  // While open: a press outside closes it without moving focus. A scroll, a window blur or a resize closes it and gives focus back.
+  // While open: a press outside closes it without moving focus. A non-streaming scroll, a window blur or a resize closes it and gives focus back; transcript/reasoning auto-follow scrolls are ignored.
   const isOpen = open !== null;
   useEffect(() => {
     if (!isOpen) {
