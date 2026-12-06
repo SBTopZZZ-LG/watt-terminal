@@ -2023,7 +2023,10 @@ export default function App() {
     const chat = chatIdRef.current;
     dispatchTranscript({ type: 'approval_answering', callId, approve });
     api.approveTool(chat, callId, approve).then(
-      () => dispatchTranscript({ type: 'approval_sent', callId }),
+      () => {
+        tabs.clearAttention(chat, callId);
+        dispatchTranscript({ type: 'approval_sent', callId });
+      },
       (e) => dispatchTranscript({ type: 'approval_failed', callId, message: errorText(e) }),
     );
   };
@@ -2035,9 +2038,14 @@ export default function App() {
   const answerQuestions = (callId: string, answers: QuestionAnswerInput[]) => {
     const chat = chatIdRef.current;
     dispatchTranscript({ type: 'question_answering', callId, answers });
-    api.answerQuestions(chat, callId, answers).catch((e) => {
-      dispatchTranscript({ type: 'question_failed', callId, message: errorText(e) });
-    });
+    api.answerQuestions(chat, callId, answers).then(
+      () => {
+        tabs.clearAttention(chat, callId);
+      },
+      (e) => {
+        dispatchTranscript({ type: 'question_failed', callId, message: errorText(e) });
+      },
+    );
   };
 
   const pendingApproval = firstPendingApproval(transcript);

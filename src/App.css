@@ -210,7 +210,6 @@ a {
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
 }
 
 .term-tab-cell {
@@ -952,6 +951,8 @@ a {
   width: 32px;
 }
 
+.agent-panel.is-rail > .chat-tabs,
+.agent-panel.is-rail > .chat-find,
 .agent-panel.is-rail > .transcript,
 .agent-panel.is-rail > .todo-panel,
 .agent-panel.is-rail > .bar {
@@ -1152,7 +1153,6 @@ a {
   padding: 6px 12px;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
   border-bottom: 1px dashed var(--rule);
 }
 
