@@ -1,6 +1,6 @@
 [package]
 name = "watt-terminal"
-version = "0.1.0"
+version = "0.1.1"
 description = "A terminal where you and an AI agent share persistent shell tabs grouped into chats"
 authors = ["SBTopZZZ-LG"]
 edition = "2024"

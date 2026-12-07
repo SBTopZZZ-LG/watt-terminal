@@ -84,6 +84,25 @@ describe('Transcript: tool groups', () => {
     expect(html).toContain('class="tool-group-items"');
     expect(html.indexOf('class="tool-group-items"')).toBeLessThan(html.indexOf('class="approval approval-resolved"'));
   });
+
+  it('the group is a manual disclosure, not a details element: a header button over a body that starts closed, hidden and inert', () => {
+    const html = render([
+      { type: 'agent_event', event: { type: 'tool_call', call_id: 'c1', name: 'run_command', args: {} } },
+      { type: 'agent_event', event: { type: 'tool_result', call_id: 'c1', name: 'run_command', ok: true, decision: 'read', result: {} } },
+      { type: 'agent_event', event: { type: 'tool_call', call_id: 'c2', name: 'get_cwd', args: {} } },
+      { type: 'agent_event', event: { type: 'tool_result', call_id: 'c2', name: 'get_cwd', ok: true, decision: 'read', result: {} } },
+    ]);
+    expect(html).toContain('class="tool tool-group"');
+    expect(html).not.toContain('<details');
+    expect(html).not.toContain('<summary');
+    expect(html).toContain('class="tool-head"');
+    expect(html).toContain('aria-expanded="false"');
+    const controls = /aria-controls="([^"]+)"/.exec(html)?.[1];
+    expect(controls).toBeDefined();
+    expect(html).toContain(`id="${controls}"`);
+    expect(html).toMatch(/<div class="tool-group-items"[^>]*hidden/);
+    expect(html).toMatch(/<div class="tool-group-items"[^>]*inert/);
+  });
 });
 
 describe('Transcript: approval countdown', () => {
@@ -306,11 +325,11 @@ describe('Transcript: interactive command groups', () => {
   it('a long typed text is cut in the row summary', () => {
     const long = 'x'.repeat(80);
     const html = render([{ type: 'agent_event', event: { type: 'tool_call', call_id: 'k2', name: 'send_keys', args: { text: long } } }]);
-    // The summary's text is cut; the full text is in its tip (data-tip, not visible) and in the row's details (its <pre>).
-    const summary = /<summary>([^]*?)<\/summary>/.exec(html)?.[1] ?? '';
-    expect(summary).toContain(`${'x'.repeat(59)}…`);
-    expect(summary.replace(/data-tip="[^"]*"/, '')).not.toContain('x'.repeat(60));
-    expect(summary).toContain(`data-tip="${'x'.repeat(80)}"`);
+    // The header's text is cut; the full text is in its tip (data-tip, not visible) and in the row's body (its <pre>).
+    const head = /<button[^>]*class="tool-head"[^>]*>([\s\S]*?)<\/button>/.exec(html)?.[1] ?? '';
+    expect(head).toContain(`${'x'.repeat(59)}…`);
+    expect(head.replace(/data-tip="[^"]*"/, '')).not.toContain('x'.repeat(60));
+    expect(head).toContain(`data-tip="${'x'.repeat(80)}"`);
     expect(html).toContain('x'.repeat(80));
   });
 

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent, ReactNode, UIEvent, WheelEvent } from 'react';
 import { isFileWrite, previewText } from '../lib/approvalCard';
 import { copyText } from '../lib/clipboard';
@@ -354,17 +354,22 @@ export function JumpToLatest({ busy, onClick }: { busy: boolean; onClick: (e: Mo
   );
 }
 
-/** A run of tool calls, collapsed to one line. Uncontrolled, and keyed by its first item, so it stays open as it grows. */
+/** A run of tool calls, collapsed to one line. A manual disclosure, not a native details element (see ToolRow for why),
+ * keyed by its first item, so it stays open as it grows. */
 function ToolGroup({ items, onApprove, onAnswerQuestions }: { items: GroupItem[]; onApprove: Props['onApprove']; onAnswerQuestions: Props['onAnswerQuestions'] }) {
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
   return (
-    <details className="tool tool-group">
-      <summary>{toolGroupSummary(items)}</summary>
-      <div className="tool-group-items">
+    <div className="tool tool-group">
+      <button type="button" className="tool-head" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((o) => !o)}>
+        <span className="tool-summary">{toolGroupSummary(items)}</span>
+      </button>
+      <div className="tool-group-items" id={bodyId} hidden={!open} inert={!open}>
         {items.map((item) => (
           <Entry key={item.id} item={item} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} />
         ))}
       </div>
-    </details>
+    </div>
   );
 }
 

@@ -146,7 +146,7 @@ export function resolveMenu(
 
   const transcript = target.closest<HTMLElement>('.transcript-body');
   if (transcript !== null) {
-    const row = target.closest('details.tool');
+    const row = target.closest('.tool');
     const msg = target.closest('.msg');
     const pre = target.closest('.md pre');
     const link = target.closest('.md-link');

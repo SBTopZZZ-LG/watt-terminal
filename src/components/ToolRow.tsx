@@ -26,14 +26,17 @@ const TABS: { id: ToolTab; label: string }[] = [
 ];
 
 /**
- * A tool call's row: a summary (name, caption, decision, status or a wait's duration, and the one-line detail), and the
+ * A tool call's row: a header (name, caption, decision, status or a wait's duration, and the one-line detail), and the
  * expanded body with two tabs. "Input / Output" is the call as it was sent and what came back, as plain text. "JSON" is
- * the arguments and the raw result. Both panels stay in the DOM; the one not selected is hidden. Uncontrolled, like the
- * details element around it.
+ * the arguments and the raw result. Both panels stay in the DOM; the one not selected is hidden. A manual disclosure (a
+ * header button over a body that is hidden and inert when closed), not a native details element: a closed details with
+ * a nested scroller freezes the transcript scroll range in Chromium (Chromium 573252245). The body stays mounted when
+ * closed, so the tab state and the copy menu keep working.
  */
 export function ToolRow({ item }: { item: ToolItem }) {
   const uid = useId();
   const [tab, setTab] = useState<ToolTab>('io');
+  const [open, setOpen] = useState(false);
   // A declined integration request is its own status, not a failure: the user chose it.
   const declined = isDeclinedIntegration(item.name, item.decision);
   const status = declined ? 'declined' : item.status === 'running' ? 'running' : item.status === 'ok' ? 'ok' : 'failed';
@@ -60,10 +63,11 @@ export function ToolRow({ item }: { item: ToolItem }) {
   const output = toolOutput(item.name, item.result);
   const input = toolInput(item.name, item.args);
   const outputPlaceholder = item.status === 'running' && output === '' ? '…waiting for output' : output === '' ? '(no output)' : output;
+  const bodyId = `${uid}-body`;
 
   return (
-    <details className={`tool tool-${status}`}>
-      <summary>
+    <div className={`tool tool-${status}`}>
+      <button type="button" className="tool-head" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((o) => !o)}>
         <span className="tool-summary">
           <span className="tool-line">
             {head.label}
@@ -87,8 +91,8 @@ export function ToolRow({ item }: { item: ToolItem }) {
             </span>
           )}
         </span>
-      </summary>
-      <div className="tool-tabs">
+      </button>
+      <div className="tool-tabs" id={bodyId} hidden={!open} inert={!open}>
         <div role="tablist" aria-label="Tool call view" className="tool-tab-strip" onKeyDown={onTabKeyDown}>
           {TABS.map((t) => {
             const active = t.id === tab;
@@ -121,6 +125,6 @@ export function ToolRow({ item }: { item: ToolItem }) {
           {restored && <div className="tool-io-note">Restored from history: the result is the text the model saw.</div>}
         </div>
       </div>
-    </details>
+    </div>
   );
 }

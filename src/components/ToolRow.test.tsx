@@ -106,6 +106,29 @@ describe('ToolRow: the panels', () => {
   });
 });
 
+describe('ToolRow: the disclosure', () => {
+  // No DOM environment is installed, so the toggle itself is not clicked: the wiring (aria-expanded, aria-controls and
+  // the matching body id) is what makes the header toggle the body.
+  it('is a manual disclosure, not a details element: a header button over a body that starts closed, hidden and inert', () => {
+    const html = renderToStaticMarkup(<ToolRow item={row({ args: { command: 'ls' }, result: {} })} />);
+    expect(html).not.toContain('<details');
+    expect(html).not.toContain('<summary');
+    expect(html).toContain('class="tool-head"');
+    expect(html).toContain('aria-expanded="false"');
+    const controls = /aria-controls="([^"]+)"/.exec(html)?.[1];
+    expect(controls).toBeDefined();
+    expect(html).toContain(`id="${controls}"`);
+    // The tab panels stay mounted (tab state and the copy menu keep working) but hidden.
+    expect(html).toContain('class="tool-tabs"');
+    expect(html).toMatch(/<div class="tool-tabs"[^>]*hidden/);
+    expect(html).toMatch(/<div class="tool-tabs"[^>]*inert/);
+  });
+
+  it('keeps the row status class on the wrapper', () => {
+    expect(renderToStaticMarkup(<ToolRow item={row({ status: 'failed', decision: null, result: 'x', args: {} })} />)).toContain('class="tool tool-failed"');
+  });
+});
+
 describe('ToolRow: the summary', () => {
   it('a wait row shows the time it waited, not the bare status', () => {
     const html = renderToStaticMarkup(<ToolRow item={row({ name: 'wait', args: { seconds: 5 }, result: { reason: 'screen_changed', waited_ms: 4900, state: 'running', screen: { rows: [] } } })} />);

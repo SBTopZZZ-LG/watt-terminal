@@ -2217,29 +2217,30 @@ a {
   color: var(--muted);
 }
 
-.tool summary {
-  cursor: pointer;
-  font-family: var(--mono);
-  font-size: 12px;
-}
-
-/* A tool row's summary is two lines: the name, caption, decision and status, then the command or typed input. Both
-   lines are blocks that shrink to nothing, so the row holds at a 240px side dock; the first line wraps, the detail
-   stays one line and ellipsises. The native marker is hidden and replaced with a custom ▸/▾ in its own grid
-   column, so the marker stays aligned with the first line instead of being forced onto its own line. */
-.tool:not(.tool-group) > summary {
+/*
+ * A transcript tool entry is a manual disclosure (a div with a header button and a body that is hidden and inert when
+ * closed), not a native details element: a closed details with a nested scroller freezes the transcript scroll range in
+ * Chromium (Chromium 573252245). The header keeps the old summary look: a custom ▸/▾ marker in its own grid column, so
+ * the marker stays aligned with the first line, then the two-line summary (the name, caption, decision and status, then
+ * the command or typed input). The first line wraps, the detail stays one line and ellipsises.
+ */
+.tool-head {
   display: grid;
   grid-template-columns: 12px minmax(0, 1fr);
   column-gap: 4px;
   align-items: start;
-  list-style: none;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: left;
 }
 
-.tool:not(.tool-group) > summary::-webkit-details-marker {
-  display: none;
-}
-
-.tool:not(.tool-group) > summary::before {
+.tool-head::before {
   content: "▸";
   grid-column: 1;
   grid-row: 1;
@@ -2248,8 +2249,13 @@ a {
   line-height: 1.7;
 }
 
-.tool:not(.tool-group)[open] > summary::before {
+.tool-head[aria-expanded="true"]::before {
   content: "▾";
+}
+
+.tool-head:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .tool-summary {
@@ -2279,17 +2285,17 @@ a {
   color: var(--muted);
 }
 
-.tool-failed summary {
+.tool-failed > .tool-head {
   color: var(--fail);
 }
 
 /* Declined is the user's choice, not a failure: muted, like a routine row. */
-.tool-declined summary {
+.tool-declined > .tool-head {
   color: var(--muted);
 }
 
 /* The rows inside an open group hang under its summary on a dashed rule. The summary is brighter than its rows. */
-.tool-group > summary {
+.tool-group > .tool-head {
   color: var(--muted-bright);
 }
 
