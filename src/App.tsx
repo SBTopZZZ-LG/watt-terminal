@@ -60,7 +60,8 @@ import { NEW_DRAFT_KEY, forgetAllSuggestions, forgetConversation, forgetEverythi
 import { SEND_WHILE_SWITCHING_NOTICE, switchRefusal } from './lib/switchGuard';
 import { drainBatch, enqueue, markSteered, QUEUE_SLOT_POLL_MS, QUEUE_SLOT_WAIT_MS, removeInjected, removeQueued, shouldDrain, takeWithdrawn, unsteer } from './lib/messageQueue';
 import type { QueuedMessage } from './lib/messageQueue';
-import type { AttachmentInput, HistoryGroupBy, InputState, LlmStatus, LoadedConversation, QueueMode, QuestionAnswerInput, SessionEvent, SettingsStateView, Status, ThinkingMode, UiState, UiStatePatch, WireEvent } from './lib/types';
+import { MODEL_REFRESH_CHECK_MS, MODEL_REFRESH_TOAST_MS } from './lib/modelRefresh';
+import type { AttachmentInput, HistoryGroupBy, InputState, LlmStatus, LoadedConversation, QueueMode, QuestionAnswerInput, RemovedModel, SessionEvent, SettingsStateView, Status, ThinkingMode, UiState, UiStatePatch, WireEvent } from './lib/types';
 import { recoveryKind } from './lib/settingsRecovery';
 import { TerminalView } from './components/TerminalView';
 import { TabStrip } from './components/TabStrip';
@@ -77,6 +78,7 @@ import { AgentPanel, Workspace } from './components/AgentPanel';
 import { AgentActivityToast } from './components/AgentActivityToast';
 import { ApprovalToast } from './components/ApprovalToast';
 import { BackgroundAttentionToast } from './components/BackgroundAttentionToast';
+import { ModelRefreshToast } from './components/ModelRefreshToast';
 import { HistoryView } from './components/HistoryView';
 import { HelpDialog } from './components/HelpDialog';
 import type { HelpLoad } from './components/HelpDialog';
@@ -170,6 +172,12 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // Bare `/model` opens Settings with the default-model select focused. Any other open leaves focus alone.
   const [settingsFocusModel, setSettingsFocusModel] = useState(false);
+  // The daily model refresh (see refresh_models_if_due): the toast for removed models, the token an open Settings
+  // dialog refetches on, and the tab request a clicked toast makes.
+  const [modelRefreshToastState, setModelRefreshToastState] = useState<{ id: number; removed: RemovedModel[] } | null>(null);
+  const modelRefreshToastSeq = useRef(0);
+  const [settingsReloadToken, setSettingsReloadToken] = useState(0);
+  const [settingsTabRequest, setSettingsTabRequest] = useState<{ tab: string; token: number }>({ tab: 'models', token: 0 });
   // The `/help` dialog. It loads fresh on each open and never writes to the transcript.
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpState, setHelpState] = useState<HelpLoad>({ kind: 'loading' });
@@ -444,6 +452,75 @@ export default function App() {
       () => undefined,
     );
   }, []);
+
+  // The daily model-list refresh check. Guarded while in flight (startup, the hourly timer, window focus and
+  // visibility can stack up); errors, busy and not_due are ignored. A refreshed outcome with removed models shows
+  // the toast; any change bumps the token an open Settings dialog refetches on. Never focuses the window.
+  const modelRefreshInFlight = useRef(false);
+  const checkModelRefresh = useCallback(() => {
+    if (modelRefreshInFlight.current) {
+      return;
+    }
+    modelRefreshInFlight.current = true;
+    api.refreshModelsIfDue().then(
+      (outcome) => {
+        modelRefreshInFlight.current = false;
+        if (outcome.status !== 'refreshed') {
+          return;
+        }
+        if (outcome.removed.length > 0) {
+          modelRefreshToastSeq.current += 1;
+          setModelRefreshToastState({ id: modelRefreshToastSeq.current, removed: outcome.removed });
+        }
+        if (outcome.added > 0 || outcome.updated > 0 || outcome.removed.length > 0) {
+          setSettingsReloadToken((t) => t + 1);
+        }
+        refreshSettingsState();
+      },
+      () => {
+        modelRefreshInFlight.current = false;
+      },
+    );
+  }, [refreshSettingsState]);
+
+  useEffect(() => {
+    checkModelRefresh();
+    const timer = window.setInterval(checkModelRefresh, MODEL_REFRESH_CHECK_MS);
+    const onFocus = () => checkModelRefresh();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkModelRefresh();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [checkModelRefresh]);
+
+  // The "Models refreshed" toast dismisses itself after a while, without taking focus.
+  useEffect(() => {
+    if (modelRefreshToastState === null) {
+      return;
+    }
+    const id = modelRefreshToastState.id;
+    const timer = window.setTimeout(() => {
+      setModelRefreshToastState((cur) => (cur !== null && cur.id === id ? null : cur));
+    }, MODEL_REFRESH_TOAST_MS);
+    return () => window.clearTimeout(timer);
+  }, [modelRefreshToastState]);
+
+  /** Clicking the "Models refreshed" toast opens Settings on the Models tab, even when it is already open. */
+  const openSettingsModels = () => {
+    setModelRefreshToastState(null);
+    setSettingsFocusModel(false);
+    setSettingsOpen(true);
+    setSettingsTabRequest((r) => ({ tab: 'models', token: r.token + 1 }));
+    refreshSettingsState();
+  };
 
   /** Opens the AI settings, and reads the settings state again on the way in, so the chip and the banner match the file. */
   const openSettings = () => {
@@ -2539,9 +2616,14 @@ export default function App() {
           }}
         />
       )}
+      {modelRefreshToastState !== null && (
+        <ModelRefreshToast removed={modelRefreshToastState.removed} dock={panel.dock} onOpen={openSettingsModels} />
+      )}
       {settingsOpen && (
         <SettingsDialog
           focusModel={settingsFocusModel}
+          reloadToken={settingsReloadToken}
+          tabRequest={settingsTabRequest}
           onClose={closeSettings}
           onChanged={() => refreshStatus(chatIdRef.current)}
           onViewLoaded={refreshSettingsState}

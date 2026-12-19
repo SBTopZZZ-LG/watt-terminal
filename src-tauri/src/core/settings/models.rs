@@ -10,9 +10,13 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{MAX_MODEL_ID_CHARS, MAX_VARIANTS_PER_MODEL, Model, ModelSource, ModelVariant, Provider, VariantSource, valid_variant_id};
+use super::{
+    MAX_MODEL_ID_CHARS, MAX_VARIANTS_PER_MODEL, Model, ModelRef, ModelSource, ModelVariant, Provider, Settings,
+    VariantSource, valid_variant_id,
+};
 use crate::core::chat::redact::Redactor;
 use crate::core::llm::{self, LlmError, ProviderConfig};
 
@@ -26,6 +30,28 @@ const MAX_MODELS: usize = 2000;
 const MAX_CONTEXT_TOKENS: u64 = 100_000_000;
 /// Longest error message kept, in characters.
 const MESSAGE_LIMIT: usize = 300;
+/// How often the all-provider model-list refresh runs at most: once a day.
+pub const MODELS_REFRESH_INTERVAL_SECS: u64 = 86_400;
+
+/// Whether a refresh is due: never refreshed, or at least one interval has passed since the last one.
+pub fn models_refresh_due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|t| now.saturating_sub(t) >= MODELS_REFRESH_INTERVAL_SECS)
+}
+
+/// One fetched model that a merge removed because the provider no longer lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedModel {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+/// What one `merge_fetched` changed, counted against the incoming list before anything moved.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MergeReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: Vec<RemovedModel>,
+}
 
 /// One model from a provider's list. `context` is the size the provider reported, if it reported one. `vision` says
 /// whether the provider lists image input among the model's input modalities: Some(true) with "image" in
@@ -305,7 +331,7 @@ fn from_llm(err: LlmError) -> ModelsError {
     }
 }
 
-/// Folds a fetched list into a provider's models.
+/// Folds a fetched list into a provider's models and reports what changed.
 ///
 /// Custom models are kept exactly as they are. A fetched model that is still listed is updated: its provider context
 /// becomes the newly reported value, its user override (`context_limit`) is kept, and its auto variants are replaced
@@ -313,9 +339,9 @@ fn from_llm(err: LlmError) -> ModelsError {
 /// id at resolution). The merged variants are capped at `MAX_VARIANTS_PER_MODEL`: manual variants are always kept and
 /// auto variants beyond the cap are dropped in incoming order, so the merged model always validates. A fetched model
 /// that is no longer listed is removed. Models that are new are appended with the fetched auto variants (also capped), sorted by id. An existing model keeps its place. A fetched id that a custom model already
-/// uses is ignored, so ids stay unique. The settings default is not checked here; the caller decides what to do about
-/// a removed default.
-pub fn merge_fetched(provider: &mut Provider, fetched: Vec<FetchedModel>) {
+/// uses is ignored, so ids stay unique. The settings default is not checked here, and gets no special treatment: a
+/// removed default is reported like any other removal; the caller runs `reconcile_default` afterwards.
+pub fn merge_fetched(provider: &mut Provider, fetched: Vec<FetchedModel>) -> MergeReport {
     // First occurrence wins, and sorting gives the append order.
     let mut fresh: BTreeMap<String, FetchedModel> = BTreeMap::new();
     for model in fetched {
@@ -324,6 +350,23 @@ pub fn merge_fetched(provider: &mut Provider, fetched: Vec<FetchedModel>) {
         }
     }
     let existing: HashSet<String> = provider.models.iter().map(|m| m.id.clone()).collect();
+
+    // Counts against the incoming list, before anything moves. A fetched id a custom model already uses is
+    // neither added nor updated; a removed fetched model is reported wherever it sat, default included.
+    let report = MergeReport {
+        added: fresh.keys().filter(|id| !existing.contains(*id)).count(),
+        updated: provider
+            .models
+            .iter()
+            .filter(|m| m.source == ModelSource::Fetched && fresh.contains_key(&m.id))
+            .count(),
+        removed: provider
+            .models
+            .iter()
+            .filter(|m| m.source == ModelSource::Fetched && !fresh.contains_key(&m.id))
+            .map(|m| RemovedModel { provider_id: provider.id.clone(), model_id: m.id.clone() })
+            .collect(),
+    };
 
     let mut merged = Vec::with_capacity(provider.models.len() + fresh.len());
     for model in std::mem::take(&mut provider.models) {
@@ -361,6 +404,47 @@ pub fn merge_fetched(provider: &mut Provider, fetched: Vec<FetchedModel>) {
         }
     }
     provider.models = merged;
+    report
+}
+
+/// Reconciles the default model after one or more providers were refreshed (`refreshed_provider_ids`).
+///
+/// A default on a provider that was not refreshed is untouched. On a refreshed provider the default stays when its
+/// model is still listed, except that a variant the merged model no longer has is cleared (the base model takes
+/// over). A default model that is gone is replaced by the first remaining model of the same provider, else the first
+/// model of the first provider (in settings order) that has any, else there is no default. A replacement default has
+/// no variant.
+pub fn reconcile_default(settings: &mut Settings, refreshed_provider_ids: &[&str]) {
+    let Some(default) = &settings.default_model else {
+        return;
+    };
+    if !refreshed_provider_ids.contains(&default.provider_id.as_str()) {
+        return;
+    }
+    let provider_id = default.provider_id.clone();
+    let model_id = default.model_id.clone();
+    let variant = default.variant.clone();
+
+    if let Some(provider) = settings.provider(&provider_id) {
+        if let Some(model) = provider.model(&model_id) {
+            if variant.as_deref().is_some_and(|v| model.variant(v).is_none()) {
+                settings.default_model.as_mut().expect("the default was checked above").variant = None;
+            }
+            return;
+        }
+        if let Some(first) = provider.models.first() {
+            settings.default_model = Some(ModelRef { provider_id, model_id: first.id.clone(), variant: None });
+            return;
+        }
+    }
+    for provider in &settings.providers {
+        if let Some(first) = provider.models.first() {
+            settings.default_model =
+                Some(ModelRef { provider_id: provider.id.clone(), model_id: first.id.clone(), variant: None });
+            return;
+        }
+    }
+    settings.default_model = None;
 }
 
 /// The model-list URL: the explicit `models_url` if set, else the chat URL with its `/chat/completions` ending
@@ -918,6 +1002,101 @@ mod tests {
         let truncated = kept.variant("v19").is_none();
         assert!(!survives, "the surviving default would be kept by apply_fetched");
         assert!(truncated, "the truncated default would be cleared by apply_fetched");
+    }
+
+    fn stored(id: &str, source: ModelSource) -> Model {
+        Model { id: id.into(), context_limit: None, provider_context: None, vision: None, source, variants: Vec::new(), sampling: Default::default() }
+    }
+
+    fn model_ref(provider_id: &str, model_id: &str, variant: Option<&str>) -> ModelRef {
+        ModelRef { provider_id: provider_id.into(), model_id: model_id.into(), variant: variant.map(str::to_string) }
+    }
+
+    fn settings_with(providers: Vec<Provider>, default: Option<ModelRef>) -> Settings {
+        Settings { providers, default_model: default, ..Default::default() }
+    }
+
+    #[test]
+    fn merge_report_counts_against_the_incoming_list_and_names_the_removed() {
+        let mut provider = provider_with(vec![
+            stored("mine", ModelSource::Custom),
+            stored("kept", ModelSource::Fetched),
+            stored("gone", ModelSource::Fetched),
+        ]);
+        // "gone" stands in for the default model: the merge gets no special case for it and reports it removed.
+        let report = merge_fetched(
+            &mut provider,
+            vec![fetched("kept", None), fetched("zeta", None), fetched("alpha", None), fetched("mine", Some(7777))],
+        );
+        assert_eq!(report.added, 2, "alpha and zeta; the custom collision is not an addition");
+        assert_eq!(report.updated, 1);
+        assert_eq!(report.removed, vec![RemovedModel { provider_id: "p".into(), model_id: "gone".into() }]);
+    }
+
+    #[test]
+    fn refresh_due_boundaries() {
+        assert!(models_refresh_due(None, 0));
+        assert!(models_refresh_due(None, 1_700_000_000));
+        assert!(!models_refresh_due(Some(1_000), 1_000 + MODELS_REFRESH_INTERVAL_SECS - 1));
+        assert!(models_refresh_due(Some(1_000), 1_000 + MODELS_REFRESH_INTERVAL_SECS));
+        assert!(!models_refresh_due(Some(2_000), 1_000), "a clock behind the stamp is not due");
+        assert_eq!(MODELS_REFRESH_INTERVAL_SECS, 86_400);
+    }
+
+    #[test]
+    fn reconcile_leaves_a_default_on_an_unrefreshed_provider_alone() {
+        let mut settings = settings_with(
+            vec![provider_with(vec![stored("kept", ModelSource::Fetched)])],
+            Some(model_ref("p", "gone", Some("fast"))),
+        );
+        reconcile_default(&mut settings, &["other"]);
+        assert_eq!(settings.default_model, Some(model_ref("p", "gone", Some("fast"))));
+
+        let mut settings = settings_with(vec![provider_with(vec![stored("kept", ModelSource::Fetched)])], None);
+        reconcile_default(&mut settings, &["p"]);
+        assert_eq!(settings.default_model, None, "no default stays no default");
+    }
+
+    #[test]
+    fn reconcile_clears_a_gone_variant_and_keeps_a_surviving_one() {
+        let mut kept = stored("kept", ModelSource::Fetched);
+        kept.variants = vec![manual_variant("mine")];
+        let mut settings = settings_with(vec![provider_with(vec![kept])], Some(model_ref("p", "kept", Some("fast"))));
+        reconcile_default(&mut settings, &["p"]);
+        assert_eq!(settings.default_model, Some(model_ref("p", "kept", None)), "the base model takes over");
+
+        let mut kept = stored("kept", ModelSource::Fetched);
+        kept.variants = vec![manual_variant("fast")];
+        let mut settings = settings_with(vec![provider_with(vec![kept])], Some(model_ref("p", "kept", Some("fast"))));
+        reconcile_default(&mut settings, &["p"]);
+        assert_eq!(settings.default_model, Some(model_ref("p", "kept", Some("fast"))));
+    }
+
+    #[test]
+    fn reconcile_falls_back_to_the_first_remaining_model_of_the_same_provider() {
+        let settings_providers = vec![provider_with(vec![
+            stored("mine", ModelSource::Custom),
+            stored("kept", ModelSource::Fetched),
+        ])];
+        let mut settings = settings_with(settings_providers, Some(model_ref("p", "gone", Some("fast"))));
+        reconcile_default(&mut settings, &["p"]);
+        assert_eq!(settings.default_model, Some(model_ref("p", "mine", None)));
+    }
+
+    #[test]
+    fn reconcile_falls_back_to_the_first_model_of_any_provider_then_to_none() {
+        let mut other = provider_with(vec![stored("first", ModelSource::Fetched), stored("second", ModelSource::Custom)]);
+        other.id = "q".into();
+        let mut settings = settings_with(
+            vec![provider_with(Vec::new()), other],
+            Some(model_ref("p", "gone", Some("fast"))),
+        );
+        reconcile_default(&mut settings, &["p"]);
+        assert_eq!(settings.default_model, Some(model_ref("q", "first", None)));
+
+        let mut settings = settings_with(vec![provider_with(Vec::new())], Some(model_ref("p", "gone", None)));
+        reconcile_default(&mut settings, &["p"]);
+        assert_eq!(settings.default_model, None, "no model anywhere means no default");
     }
 
     #[test]

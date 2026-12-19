@@ -30,8 +30,12 @@ Settings, then “MCP”. Each row has “Edit”, “Restart”, “Logs” and
 ## Add a provider and its models
 Settings, then “Models”, then “Providers”, then “Add provider”. In the provider editor: “Headers” (“Add header”), then “Models” (“Fetch models” to read the list from the provider, or “Add custom model”), then “Save provider”. “Delete provider” removes it. Its API key is typed in the editor and stored in the secret store (the keychain, or a file where no keychain is available). It is never shown again.
 
+Each model row shows “Fetched” or “Custom”. A fetched model came from the provider's list; a custom model was added or edited by hand. Model ids are edited inline in the row: editing a fetched model's id turns it “Custom”, and refreshes then leave it alone. Renaming the default model keeps the default on it, under its new id.
+
+Fetched models refresh themselves at most once a day: the check runs at launch and while Watt is running (hourly, and when the window is focused again). A refresh adds new provider models and updates existing fetched ones, and removes fetched models the provider no longer lists; custom models stay. If the default model is removed that way, the default switches to the first remaining model on the same provider, else to the first model on any provider, else to none. When a refresh removes models, a “Models refreshed” toast names the removed models; click it to open Settings on the “Models” tab. If a provider's refresh fails, that provider is left unchanged and the refresh is retried at the next check; the daily timestamp only advances when every provider succeeds. “Fetch models” in the editor does the same update for that one provider by hand, and its note names any models it removed.
+
 ## Change the default model
-Settings, then “Models”, then “Default model”: choose the “Model”, and then a “Variant” if the model has one. “None (mock agent)” turns the agent off. The choice is used for new messages. `/model provider/model` switches it from the message box.
+Settings, then “Models”, then “Default model”: choose the “Model”, and then a “Variant” if the model has one. “None (mock agent)” turns the agent off. The choice is used for new messages. `/model provider/model` switches it from the message box. Editing the default model's id in its provider editor keeps the default on it, under the new id.
 
 ## Change the context limit
 Settings, then “Models”, then “Global context limit”: type the “Tokens” value. Empty means no limit. “Clear” removes it.

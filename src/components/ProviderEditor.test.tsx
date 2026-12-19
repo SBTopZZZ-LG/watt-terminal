@@ -8,8 +8,10 @@ import {
   draftNew,
   emptySampling,
   newHeaderDraft,
+  newModelDraft,
   renameHeader,
   toggleSecret,
+  withModelId,
 } from '../lib/settingsForm';
 import type { DraftProblems, ProviderDraft, SamplingDraft, VariantDraft } from '../lib/settingsForm';
 import type { Provider } from '../lib/types';
@@ -49,7 +51,7 @@ function props(over: Partial<ProviderEditorProps> = {}): ProviderEditorProps {
     locked: false,
     saving: false,
     saveError: null,
-    defaultModelId: null,
+    defaultModelKey: null,
     defaultVariantId: null,
     fetching: false,
     fetchNote: null,
@@ -243,7 +245,7 @@ describe('ProviderEditor: validation and save', () => {
     };
     const problems: DraftProblems = {
       headers: { bad: '"Authorization" must be a secret header, so its value stays out of settings.json.' },
-      models: { mini: 'Model "mini" is listed more than once.' },
+      models: { [SAVED.models[1].key]: 'Model "mini" is listed more than once.' },
       variants: {},
       chat_url: 'Chat URL must use http or https.',
       max_tokens: 'Max output tokens must be a whole number of at least 1, or blank.',
@@ -327,7 +329,7 @@ describe('ProviderEditor: validation and save', () => {
 
 describe('ProviderEditor: models', () => {
   it('the default model cannot be removed, and the reason is the title', () => {
-    const out = html({ defaultModelId: 'big/one' });
+    const out = html({ defaultModelKey: SAVED.models[0].key });
     const remove = buttonLabelled(out, 'Remove model big/one');
     expect(remove).toContain('disabled=""');
     expect(remove).toContain('This is the default model.');
@@ -335,23 +337,37 @@ describe('ProviderEditor: models', () => {
     expect(buttonLabelled(out, 'Remove model mini')).not.toContain('disabled');
   });
 
-  it('a model shows its source, the provider context and the override as text', () => {
+  it('a renamed default model keeps its default marker and removal protection, by key', () => {
+    const d = withModelId(SAVED, SAVED.models[1].key, 'mini-2');
+    const out = html({ draft: d, saved: SAVED, defaultModelKey: SAVED.models[1].key });
+    expect(buttonLabelled(out, 'Remove model mini-2')).toContain('disabled=""');
+    expect(out).toContain('>default</span>');
+  });
+
+  it('a model shows its source label, the provider context and the override as text', () => {
     const out = html();
-    expect(out).toContain('>fetched</span>');
+    expect(out).toContain('>Fetched</span>');
+    expect(out).toContain('>Custom</span>');
     expect(out).toContain('128,000 context');
     expect(inputLabelled(out, 'Context limit for mini')).toContain('value="4000"');
     expect(inputLabelled(out, 'Context limit for big/one')).toContain('placeholder="none"');
   });
 
-  it('a model id is shown as text, not markup', () => {
-    const d = { ...SAVED, models: [{ id: '<b>x</b>', source: 'custom' as const, context_limit: '', provider_context: null, variants: [], sampling: emptySampling() }] };
+  it('a model id is an inline editable input, shown as text not markup', () => {
+    const idInput = inputLabelled(html(), 'Model id for big/one');
+    expect(idInput).toContain('value="big/one"');
+    expect(idInput).not.toContain('disabled');
+    const d = { ...SAVED, models: [newModelDraft('<b>x</b>')] };
     const out = html({ draft: d, saved: d });
     expect(out).toContain('&lt;b&gt;x&lt;/b&gt;');
     expect(out).not.toContain('<b>x</b>');
+    expect(out).not.toContain('<span class="settings-model-id">');
   });
 
-  it('a model listed twice is reported next to it', () => {
-    const out = html({ problems: { headers: {}, models: { mini: 'Model "mini" is listed more than once.' }, variants: {} } });
+  it('a model listed twice is reported next to it, keyed by row key', () => {
+    const out = html({
+      problems: { headers: {}, models: { [SAVED.models[1].key]: 'Model "mini" is listed more than once.' }, variants: {} },
+    });
     expect(out).toContain('Model &quot;mini&quot; is listed more than once.');
   });
 
@@ -373,6 +389,18 @@ describe('ProviderEditor: locked and busy', () => {
     const out = html({ saving: true, draft: { ...SAVED, stream: false } });
     expect(out).toContain('Saving...');
     expect(inputLabelled(out, 'Value of header X-Team')).toContain('disabled=""');
+  });
+
+  it('a stale editor shows the background-change notice, locks its fields and actions, and still cancels', () => {
+    const out = html({ stale: true, draft: { ...SAVED, stream: false } });
+    expect(out).toContain('The models changed in the background. Close and reopen this provider to edit the saved settings.');
+    expect(inputLabelled(out, 'Model id for big/one')).toContain('disabled=""');
+    expect(inputLabelled(out, 'Value of header X-Team')).toContain('disabled=""');
+    expect(buttonText(out, 'Save provider')).toContain('disabled=""');
+    expect(buttonText(out, 'Delete provider')).toContain('disabled=""');
+    expect(buttonText(out, 'Fetch models')).toContain('disabled=""');
+    expect(buttonLabelled(out, 'Test big/one')).toContain('disabled=""');
+    expect(buttonText(out, 'Cancel')).not.toContain('disabled');
   });
 });
 
@@ -523,7 +551,7 @@ describe('ProviderEditor: variants', () => {
         ? { ...m, variants: [...m.variants, { key: 'v3', id: 'med', label: 'Med', body: '{"a":1}', source: 'manual' as const }] }
         : m,
     );
-    const out = html({ draft: d, saved: d, defaultModelId: 'mini', defaultVariantId: 'high' });
+    const out = html({ draft: d, saved: d, defaultModelKey: SAVED.models[1].key, defaultVariantId: 'high' });
     const remove = buttonLabelled(out, 'Remove variant high from mini');
     expect(remove).toContain('disabled=""');
     expect(remove).toContain('Choose another default variant first.');
@@ -532,7 +560,7 @@ describe('ProviderEditor: variants', () => {
 
   it('the default variant id cannot be edited, but its label and body can', () => {
     const d = withVariants();
-    const out = html({ draft: d, saved: d, defaultModelId: 'mini', defaultVariantId: 'high' });
+    const out = html({ draft: d, saved: d, defaultModelKey: SAVED.models[1].key, defaultVariantId: 'high' });
     const id = inputLabelled(out, 'Variant id in mini');
     expect(id).toContain('disabled=""');
     expect(id).toContain('This is the default variant. Change the default variant first.');
@@ -542,7 +570,7 @@ describe('ProviderEditor: variants', () => {
 
   it('with no default variant, every manual variant can be removed', () => {
     const d = withVariants();
-    const out = html({ draft: d, saved: d, defaultModelId: 'mini', defaultVariantId: null });
+    const out = html({ draft: d, saved: d, defaultModelKey: SAVED.models[1].key, defaultVariantId: null });
     expect(buttonLabelled(out, 'Remove variant high from mini')).not.toContain('disabled');
   });
 
@@ -556,7 +584,7 @@ describe('ProviderEditor: variants', () => {
 
   it('a variant over the cap is the model row problem', () => {
     const out = html({
-      problems: { headers: {}, models: { mini: 'Model "mini" has 17 variants, at most 16 are allowed.' }, variants: {} },
+      problems: { headers: {}, models: { [SAVED.models[1].key]: 'Model "mini" has 17 variants, at most 16 are allowed.' }, variants: {} },
     });
     expect(out).toContain('Model &quot;mini&quot; has 17 variants, at most 16 are allowed.');
   });
@@ -617,7 +645,7 @@ describe('ProviderEditor: sampling parameters', () => {
     const d = withParams({ temperature: '3' });
     const problems: DraftProblems = {
       ...NO_PROBLEMS,
-      models: { 'big/one': 'Temperature must be a number from 0 to 2.' },
+      models: { [SAVED.models[0].key]: 'Temperature must be a number from 0 to 2.' },
     };
     const out = html({ draft: d, saved: null, problems });
     expect(out).toContain('<span class="settings-error">Temperature must be a number from 0 to 2.</span>');

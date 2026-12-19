@@ -83,6 +83,9 @@ pub struct Settings {
     /// Agent behaviour that is not about approval or shells (`AgentSettings`). Missing in older files: the defaults.
     #[serde(default)]
     pub agent: AgentSettings,
+    /// Unix seconds of the last successful all-provider model-list refresh. None when never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_models_refresh_at: Option<u64>,
 }
 
 fn current_version() -> u32 {
@@ -102,6 +105,7 @@ impl Default for Settings {
             mcp: McpSettings::default(),
             skills: SkillsSettings::default(),
             agent: AgentSettings::default(),
+            last_models_refresh_at: None,
         }
     }
 }
@@ -931,6 +935,7 @@ mod tests {
             mcp: McpSettings::default(),
             skills: SkillsSettings::default(),
             agent: AgentSettings::default(),
+            last_models_refresh_at: None,
         }
     }
 
@@ -1204,6 +1209,26 @@ mod tests {
         let dir = TempDir::new();
         save(dir.path(), &valid()).unwrap();
         assert_eq!(load(dir.path()).unwrap(), valid());
+    }
+
+    #[test]
+    fn last_models_refresh_at_is_none_and_absent_in_old_files_and_round_trips_when_set() {
+        // An old file without the field loads as None, and a None is not serialized.
+        let old: Settings = serde_json::from_str(r#"{"version":1,"providers":[]}"#).unwrap();
+        assert_eq!(old.last_models_refresh_at, None);
+        let json = serde_json::to_string(&valid()).unwrap();
+        assert!(!json.contains("last_models_refresh_at"), "{json}");
+
+        // A set value round-trips through JSON and through the file.
+        let mut with_stamp = valid();
+        with_stamp.last_models_refresh_at = Some(1_700_000_000);
+        let json = serde_json::to_string(&with_stamp).unwrap();
+        assert!(json.contains("last_models_refresh_at"), "{json}");
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_models_refresh_at, Some(1_700_000_000));
+        let dir = TempDir::new();
+        save(dir.path(), &with_stamp).unwrap();
+        assert_eq!(load(dir.path()).unwrap().last_models_refresh_at, Some(1_700_000_000));
     }
 
     #[test]
