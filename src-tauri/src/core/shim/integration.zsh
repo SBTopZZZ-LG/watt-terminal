@@ -33,10 +33,38 @@ _watt_urlencode() {
   REPLY=$out
 }
 
+# Agent-history marker: Rust arms <agent_dir>/.watt-agent-<nonce> (content "<nonce>\n<command>") before writing a
+# Source::Agent line, only on a local level. Consumed exactly once, by whichever hook runs first; a stale marker
+# must never suppress a later user line, so every path that reads it truncates it.
+_watt_clear_marker() {
+  if [[ -n ${_watt_agent_file-} && -e "$_watt_agent_file" ]]; then : > "$_watt_agent_file" 2>/dev/null; fi
+  return 0
+}
+
+# zshaddhistory hook: return 1 (do not record) only when the line is exactly the armed agent command. The raw
+# line always carries a trailing newline, so all trailing newlines (never spaces) are stripped from both sides.
+_watt_add_history() {
+  local line=$1 content nonce cmd hist
+  if [[ -z ${_watt_agent_file-} || ! -r "$_watt_agent_file" ]]; then return 0; fi
+  content=$(<"$_watt_agent_file")
+  : > "$_watt_agent_file" 2>/dev/null
+  nonce=${content%%$'\n'*}
+  if [[ $content == *$'\n'* ]]; then cmd=${content#*$'\n'}; else cmd=''; fi
+  hist=$line
+  while [[ $hist == *$'\n' ]]; do hist=${hist%$'\n'}; done
+  while [[ $cmd == *$'\n' ]]; do cmd=${cmd%$'\n'}; done
+  if [[ $nonce == "$_WATT_NONCE" && $cmd == "$hist" ]]; then return 1; fi
+  return 0
+}
+
 _watt_precmd() {
   local ret=$? pst=("${pipestatus[@]}")
   local -a fixed=()
   local had_run=$_watt_ran
+  _watt_clear_marker
+  if [[ ${zshaddhistory_functions[1]} != _watt_add_history ]]; then
+    zshaddhistory_functions=(_watt_add_history ${zshaddhistory_functions:#_watt_add_history})
+  fi
   if (( _watt_ran )); then
     _watt_ran=0
     printf '\033]133;D;n=%s;exit=%d;ps=%s\033\\' "$_WATT_NONCE" "$ret" "${(j:,:)pst}"
@@ -72,6 +100,7 @@ _watt_precmd() {
 }
 
 _watt_preexec() {
+  _watt_clear_marker
   _watt_ran=1
   _watt_escape_e "$1"
   printf '\033]633;E;n=%s;%s\033\\' "$_WATT_NONCE" "$REPLY"
@@ -103,6 +132,19 @@ _watt_start() {
   typeset -g _watt_gap=$'\n'
   typeset -g _watt_gap_on=${WATT_PROMPT_GAP:-${AGENT_TERM_PROMPT_GAP:-1}}
 
+  # Agent-history suppression: the marker file for this level. An injected shell gets the shim dir from the blob
+  # (_watt_inject_agent_dir); the top-level shell gets it from the shim .zshrc's _watt_shim (still set here).
+  if [[ -n ${_watt_inject_nonce-} ]]; then
+    typeset -g _watt_agent_dir=${_watt_inject_agent_dir-}
+  else
+    typeset -g _watt_agent_dir=${_watt_shim-}
+  fi
+  if [[ -n $_watt_agent_dir ]]; then
+    typeset -g _watt_agent_file="$_watt_agent_dir/.watt-agent-$_WATT_NONCE"
+  else
+    typeset -g _watt_agent_file=
+  fi
+  zshaddhistory_functions=(_watt_add_history ${zshaddhistory_functions:#_watt_add_history})
   precmd_functions=(_watt_precmd ${precmd_functions:#_watt_precmd})
   preexec_functions+=(_watt_preexec)
   PROMPT=$_watt_pA$PROMPT$_watt_pB

@@ -19,6 +19,7 @@ use watt_terminal_lib::core::observer::{EventSink, InputState, IntegrationStatus
 use watt_terminal_lib::core::record::{Cwd, RecordStatus, Source};
 use watt_terminal_lib::core::session::{Session, SpawnConfig, SubmitError};
 use watt_terminal_lib::core::shim;
+use watt_terminal_lib::core::tools::{AgentTools, RunOutcome, SessionTools};
 
 use common::*;
 
@@ -552,6 +553,83 @@ fn drop_while_in_flight(cycle: usize, stalled: bool) {
     }
     let _ = fs::remove_dir_all(&home);
     assert!(!shim_dir.exists(), "cycle {cycle}: shim dir left behind");
+}
+
+/// Agent history suppression: a command `run_command` submits (Source::Agent) on the local shell is kept out of
+/// zsh history (in-memory and HISTFILE), its marker is consumed, and attribution/exit stay intact. A user command
+/// after it, and the exact same text typed by the user, are recorded exactly once.
+#[test]
+fn agent_command_is_kept_out_of_zsh_history_and_user_same_text_is_kept() {
+    let _g = serial();
+    let real_hist = PathBuf::from(std::env::var("HOME").expect("HOME")).join(".zsh_history");
+    let before = meta_of(&real_hist);
+    let want = unique_name("agent-history");
+    let s = start_with_histfile(&want);
+    wait_prompt(&s);
+    let tag = format!("agent-history-{}", std::process::id());
+    let agent_cmd = format!("echo {tag}");
+    let user_cmd = format!("echo user-kept-{tag}");
+
+    let tools = SessionTools::new(&s);
+    let outcome = tools.run_command(&agent_cmd, Duration::from_secs(10), None).expect("agent run_command");
+    let record = match outcome {
+        RunOutcome::Finished { record } => record,
+        other => panic!("agent command did not finish: {other:?}"),
+    };
+    assert_eq!(record.command, agent_cmd);
+    assert_eq!(record.exit_code, Some(0));
+    assert_eq!(record.output, tag);
+    assert!(matches!(record.source, Source::Agent { .. }), "source={:?}", record.source);
+    assert_eq!(record.status, RecordStatus::Complete);
+
+    // The marker was consumed by the shell hook.
+    let marker = s.shim_dir().join(format!(".watt-agent-{}", s.nonce()));
+    let marker_text = fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(marker_text, "", "marker not consumed: {marker:?}");
+
+    run(&s, &user_cmd);
+    run(&s, &agent_cmd);
+
+    let fc = run(&s, "fc -l 1");
+    let agent_lines = fc.output.lines().filter(|l| l.contains(&agent_cmd)).count();
+    assert_eq!(agent_lines, 1, "agent text in in-memory history (only the user's same-text run):\n{}", fc.output);
+    assert!(fc.output.contains(&user_cmd), "user command missing from in-memory history:\n{}", fc.output);
+
+    run(&s, "fc -W");
+    drop(s);
+    let written = fs::read_to_string(&want).unwrap_or_default();
+    let _ = fs::remove_file(&want);
+    assert_eq!(written.matches(&agent_cmd).count(), 1, "HISTFILE agent-text count:\n{written:?}");
+    assert!(written.contains(&user_cmd), "HISTFILE missing the user command:\n{written:?}");
+    assert_eq!(meta_of(&real_hist), before, "real ~/.zsh_history changed during the test");
+}
+
+/// A leading-space agent command is suppressed too (the hook compares the original line, spaces preserved).
+#[test]
+fn agent_command_with_leading_spaces_is_kept_out_of_zsh_history() {
+    let _g = serial();
+    let want = unique_name("agent-history-spaces");
+    let s = start_with_histfile(&want);
+    wait_prompt(&s);
+    let tag = format!("agent-spaces-{}", std::process::id());
+    let cmd = format!("  echo {tag}");
+    let tools = SessionTools::new(&s);
+    let outcome = tools.run_command(&cmd, Duration::from_secs(10), None).expect("agent run_command");
+    match outcome {
+        RunOutcome::Finished { record } => {
+            assert_eq!(record.exit_code, Some(0));
+            assert_eq!(record.output, tag);
+            assert!(matches!(record.source, Source::Agent { .. }), "source={:?}", record.source);
+        }
+        other => panic!("agent command did not finish: {other:?}"),
+    }
+    let fc = run(&s, "fc -l 1");
+    assert!(!fc.output.contains(&tag), "leading-space agent command reached history:\n{}", fc.output);
+    run(&s, "fc -W");
+    drop(s);
+    let written = fs::read_to_string(&want).unwrap_or_default();
+    let _ = fs::remove_file(&want);
+    assert!(!written.contains(&tag), "leading-space agent command reached HISTFILE:\n{written:?}");
 }
 
 /// WATT_HISTFILE (dev only): the shell's HISTFILE is the requested path, and nothing reaches the real history.

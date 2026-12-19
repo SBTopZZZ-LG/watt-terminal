@@ -54,6 +54,9 @@ The chat shows “Command finished: redoing the reply.” when a command you wer
 ## Writing a file on a remote shell
 write_file and edit_file reach only this machine. On a remote shell, write a multi-line file in one run_command with a quoted heredoc: `cat > file <<'EOF'`, the lines, then `EOF`. Do not chain printf or echo with nested quotes; one missing quote stops the whole line.
 
+## Agent commands and shell history
+On a local shell, commands run through run_command are kept out of shell history, in memory and in the history file; commands the user types are kept, including the same text typed right after an agent command. Two limits: a shell on another machine (ssh or a container) is not covered, so agent commands there can appear in that shell's history; and keys the agent types into a running program are not submitted commands. If the user sees an agent command in a local history, or a command they typed missing, that is worth reporting as a bug with the shell name and the exact line.
+
 ## What to ask the user
 - The exact label or message they see, and which “AI settings” tab they are on.
 - Whether the approval chip shows “manual” or “bypass”.

@@ -7,7 +7,7 @@
 //! 2. Wait for `ESC ] 633;Ready;t=<token>;sh=<zsh|bash|pwsh> BEL` (scanner Event::Ready). The POSIX loader only prints it when
 //!    the shell is zsh, or bash >= 4.4 outside posix mode. The PowerShell loader prints it on PowerShell 5 or newer. Otherwise
 //!    it prints `Unsupported shell` and nothing else.
-//! 3. Write each line of `blob_lines(nonce, sh)`, then the line `END_MARKER`, each followed by a carriage return.
+//! 3. Write each line of `blob_lines(nonce, sh, agent_dir)`, then the line `END_MARKER`, each followed by a carriage return.
 //!    `blob_lines` does not include END_MARKER; the writer adds it.
 //! 4. Wait for Hello carrying the nonce. The loader evals the blob, which installs the hooks and prints Hello last.
 
@@ -97,21 +97,24 @@ pub fn loader_for(family: ShellFamily, token: &str) -> String {
 }
 
 /// The blob for `sh` (`zsh`, `bash` or `pwsh`), one string per line, without END_MARKER (the writer sends that after the
-/// lines). Line 1 is `_watt_inject_nonce=<nonce>` (`$env:WATT_NONCE=` for pwsh). Then the integration script with comments
-/// and blank lines removed, tabs turned into spaces and trailing spaces dropped. For bash, the history cleanup line. Last,
-/// the loader cleanup (none for pwsh, whose loader variables die with its script block).
+/// lines). Line 1 is `_watt_inject_nonce=<nonce>` (`$env:WATT_NONCE=` for pwsh). Line 2 names the local session shim
+/// directory for agent-history suppression (`_watt_inject_agent_dir='...'` POSIX, `$env:WATT_AGENT_DIR='<base64>'` for
+/// pwsh); it is empty when `agent_dir` is None (a remote shell) or the path cannot be carried on one printable line.
+/// Then the integration script with comments and blank lines removed, tabs turned into spaces and trailing spaces
+/// dropped. For bash, the history cleanup line. Last, the loader cleanup (none for pwsh, whose loader variables die
+/// with its script block).
 /// The nonce is only ever on line 1, and nothing in the blob is exported.
-pub fn blob_lines(nonce: &str, sh: &str) -> Result<Vec<String>, InjectError> {
+pub fn blob_lines(nonce: &str, sh: &str, agent_dir: Option<&std::path::Path>) -> Result<Vec<String>, InjectError> {
     if !valid_nonce(nonce) {
         return Err(InjectError::BadNonce);
     }
     let (script, bash) = match sh {
         "zsh" => (ZSH_SCRIPT, false),
         "bash" => (BASH_SCRIPT, true),
-        "pwsh" => return powershell_blob(nonce),
+        "pwsh" => return powershell_blob(nonce, agent_dir),
         other => return Err(InjectError::UnknownShell(other.to_string())),
     };
-    let mut lines = vec![format!("_watt_inject_nonce={nonce}")];
+    let mut lines = vec![format!("_watt_inject_nonce={nonce}"), posix_agent_dir_line(agent_dir)];
     lines.extend(script_lines(script));
     if bash {
         lines.push(BASH_HISTORY_CLEANUP.replace("@TAG@", LOADER_TAG));
@@ -123,11 +126,51 @@ pub fn blob_lines(nonce: &str, sh: &str) -> Result<Vec<String>, InjectError> {
 
 /// The PowerShell blob: the nonce goes in the environment (integration.ps1 reads it and removes it), then the script as it
 /// is. No cleanup lines: the script's locals and the loader's variables do not outlive the script block.
-fn powershell_blob(nonce: &str) -> Result<Vec<String>, InjectError> {
-    let mut lines = vec![format!("$env:WATT_NONCE='{nonce}'")];
+fn powershell_blob(nonce: &str, agent_dir: Option<&std::path::Path>) -> Result<Vec<String>, InjectError> {
+    let mut lines = vec![format!("$env:WATT_NONCE='{nonce}'"), powershell_agent_dir_line(agent_dir)];
     lines.extend(script_lines(PS_SCRIPT));
     check(&lines)?;
     Ok(lines)
+}
+
+/// `_watt_inject_agent_dir='<path>'` with POSIX single-quote escaping (`'` becomes `'\''`). An unusable path (None,
+/// non-UTF8, a byte outside printable ASCII, or a line over MAX_LINE) yields the empty assignment.
+fn posix_agent_dir_line(agent_dir: Option<&std::path::Path>) -> String {
+    let empty = "_watt_inject_agent_dir=''".to_string();
+    let Some(path) = agent_dir.and_then(|p| p.to_str()) else {
+        return empty;
+    };
+    if !path.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return empty;
+    }
+    let line = format!("_watt_inject_agent_dir='{}'", path.replace('\'', "'\\''"));
+    if line.len() > MAX_LINE {
+        empty
+    } else {
+        line
+    }
+}
+
+/// `$env:WATT_AGENT_DIR='<base64 path>'`. An unusable path (None, or a line over MAX_LINE) yields the empty assignment.
+/// Base64 keeps a Windows path (backslashes, spaces) safe inside one PowerShell single-quoted line.
+fn powershell_agent_dir_line(agent_dir: Option<&std::path::Path>) -> String {
+    let empty = "$env:WATT_AGENT_DIR=''".to_string();
+    let Some(path) = agent_dir else {
+        return empty;
+    };
+    let line = format!("$env:WATT_AGENT_DIR='{}'", path_base64(path));
+    if line.len() > MAX_LINE {
+        empty
+    } else {
+        line
+    }
+}
+
+/// The base64 of a path's lossy UTF-8 text. Used for the PowerShell `WATT_AGENT_DIR` env var / blob line, which
+/// integration.ps1 decodes. (Local shim dirs are ASCII.)
+pub fn path_base64(path: &std::path::Path) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes())
 }
 
 fn valid_token(token: &str) -> bool {
@@ -200,14 +243,14 @@ mod tests {
 
     #[test]
     fn history_cleanup_uses_the_loader_tag() {
-        let bash = blob_lines(NONCE, "bash").unwrap();
+        let bash = blob_lines(NONCE, "bash", None).unwrap();
         assert!(bash.iter().any(|l| l.contains("case \"$__at_h\" in *LDRTAG*)")), "the cleanup matches the loader tag");
     }
 
     #[test]
     fn blob_for_each_shell_is_valid_and_has_the_nonce_only_on_line_one() {
         for sh in ["zsh", "bash"] {
-            let lines = blob_lines(NONCE, sh).unwrap_or_else(|e| panic!("{sh}: {e}"));
+            let lines = blob_lines(NONCE, sh, None).unwrap_or_else(|e| panic!("{sh}: {e}"));
             assert_eq!(lines[0], format!("_watt_inject_nonce={NONCE}"));
             assert!(lines[1..].iter().all(|l| !l.contains(NONCE)), "{sh}: nonce leaked past line 1");
             assert!(lines.iter().all(|l| l != END_MARKER), "{sh}: end marker inside the blob");
@@ -221,30 +264,30 @@ mod tests {
 
     #[test]
     fn bash_gets_the_history_cleanup_before_the_loader_cleanup_and_zsh_does_not() {
-        let bash = blob_lines(NONCE, "bash").unwrap();
+        let bash = blob_lines(NONCE, "bash", None).unwrap();
         let n = bash.len();
         assert_eq!(bash[n - 2], BASH_HISTORY_CLEANUP.replace("@TAG@", LOADER_TAG));
-        let zsh = blob_lines(NONCE, "zsh").unwrap();
+        let zsh = blob_lines(NONCE, "zsh", None).unwrap();
         assert!(zsh.iter().all(|l| !l.contains("history 1")));
     }
 
     #[test]
     fn scripts_end_in_a_call_to_the_installer_and_have_no_top_level_return() {
-        let bash = blob_lines(NONCE, "bash").unwrap();
+        let bash = blob_lines(NONCE, "bash", None).unwrap();
         assert!(bash.iter().any(|l| l == "_at_install"), "bash installs through _at_install");
         // A `return` is only allowed indented (inside a function body). A column-0 return would run under eval.
         for sh in ["zsh", "bash"] {
-            let lines = blob_lines(NONCE, sh).unwrap();
+            let lines = blob_lines(NONCE, sh, None).unwrap();
             assert!(lines.iter().all(|l| !l.starts_with("return")), "{sh}: top-level return");
         }
     }
 
     #[test]
     fn bad_nonce_and_unknown_shell_are_refused() {
-        assert_eq!(blob_lines("abc", "zsh"), Err(InjectError::BadNonce));
-        assert_eq!(blob_lines(&"g".repeat(32), "zsh"), Err(InjectError::BadNonce));
-        assert_eq!(blob_lines("abc", "pwsh"), Err(InjectError::BadNonce));
-        assert_eq!(blob_lines(NONCE, "fish"), Err(InjectError::UnknownShell("fish".into())));
+        assert_eq!(blob_lines("abc", "zsh", None), Err(InjectError::BadNonce));
+        assert_eq!(blob_lines(&"g".repeat(32), "zsh", None), Err(InjectError::BadNonce));
+        assert_eq!(blob_lines("abc", "pwsh", None), Err(InjectError::BadNonce));
+        assert_eq!(blob_lines(NONCE, "fish", None), Err(InjectError::UnknownShell("fish".into())));
     }
 
     #[test]
@@ -276,15 +319,56 @@ mod tests {
     /// the nonce line followed by the script, with no POSIX cleanup lines.
     #[test]
     fn powershell_blob_is_the_nonce_then_the_shipped_script() {
-        let lines = blob_lines(NONCE, "pwsh").expect("the shipped integration.ps1 passes the blob rules");
+        let lines = blob_lines(NONCE, "pwsh", None).expect("the shipped integration.ps1 passes the blob rules");
         assert_eq!(lines[0], format!("$env:WATT_NONCE='{NONCE}'"));
-        assert_eq!(&lines[1..], script_lines(PS_SCRIPT).as_slice());
+        assert_eq!(lines[1], "$env:WATT_AGENT_DIR=''");
+        assert_eq!(&lines[2..], script_lines(PS_SCRIPT).as_slice());
         assert!(lines[1..].iter().all(|l| !l.contains(NONCE)), "nonce leaked past line 1");
         assert!(lines.iter().all(|l| l != END_MARKER), "end marker inside the blob");
         assert!(lines.iter().all(|l| l.is_ascii() && l.len() <= MAX_LINE && !l.ends_with(' ') && !l.contains('\t')), "line rules");
         assert!(lines.iter().all(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')), "no blank or comment lines");
         assert_ne!(lines.last().map(String::as_str), Some(UNSET_LOADER_VARS), "no POSIX loader cleanup");
         assert!(lines.iter().all(|l| !l.contains("_watt_inject_nonce")), "no POSIX nonce variable");
+    }
+
+    #[test]
+    fn agent_dir_line_is_line_two_for_posix_and_powershell() {
+        let dir = std::path::Path::new("/tmp/watt-terminal-1-test");
+        for sh in ["zsh", "bash"] {
+            let lines = blob_lines(NONCE, sh, Some(dir)).unwrap();
+            assert_eq!(lines[1], "_watt_inject_agent_dir='/tmp/watt-terminal-1-test'", "{sh}");
+            let none = blob_lines(NONCE, sh, None).unwrap();
+            assert_eq!(none[1], "_watt_inject_agent_dir=''", "{sh}: no dir, empty");
+        }
+        // A single quote in the path is escaped the POSIX way.
+        let quoted = std::path::Path::new("/tmp/it's here");
+        let lines = blob_lines(NONCE, "zsh", Some(quoted)).unwrap();
+        assert_eq!(lines[1], r"_watt_inject_agent_dir='/tmp/it'\''s here'");
+        // PowerShell carries the dir base64-encoded and decodes back to the same text.
+        let win = std::path::Path::new(r"C:\Users\me\AppData\Local\Temp\watt-terminal-1-test");
+        let lines = blob_lines(NONCE, "pwsh", Some(win)).unwrap();
+        assert_eq!(lines[1], format!("$env:WATT_AGENT_DIR='{}'", path_base64(win)));
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(path_base64(win)).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), win.to_string_lossy());
+        let none = blob_lines(NONCE, "pwsh", None).unwrap();
+        assert_eq!(none[1], "$env:WATT_AGENT_DIR=''");
+    }
+
+    #[test]
+    fn agent_dir_line_falls_back_to_empty_when_it_cannot_be_carried() {
+        // Overlong POSIX path.
+        let long = std::path::PathBuf::from(format!("/tmp/{}", "x".repeat(600)));
+        assert_eq!(posix_agent_dir_line(Some(&long)), "_watt_inject_agent_dir=''");
+        // Non-ASCII path on POSIX (would break the printable rule).
+        let non_ascii = std::path::Path::new("/tmp/caf\u{e9}");
+        assert_eq!(posix_agent_dir_line(Some(non_ascii)), "_watt_inject_agent_dir=''");
+        // Overlong base64 on PowerShell.
+        let long_ps = std::path::PathBuf::from(format!(r"C:\{}", "x".repeat(600)));
+        assert_eq!(powershell_agent_dir_line(Some(&long_ps)), "$env:WATT_AGENT_DIR=''");
+        for line in [posix_agent_dir_line(Some(&long)), powershell_agent_dir_line(Some(&long_ps))] {
+            assert!(line.len() <= MAX_LINE && line.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        }
     }
 
     #[test]

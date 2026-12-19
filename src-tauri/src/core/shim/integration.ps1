@@ -13,6 +13,17 @@ $global:WattIntegrated = $true
 
 $global:WattNonce = [string]$env:WATT_NONCE
 Remove-Item Env:WATT_NONCE -ErrorAction SilentlyContinue
+# Agent-history marker dir: base64 in WATT_AGENT_DIR (spawn env for the local shell, blob line for an injected one),
+# decoded and removed here. Empty means no local marker path (a remote shell): suppression stays off.
+$global:WattAgentDir = ''
+if ($env:WATT_AGENT_DIR) {
+  try { $global:WattAgentDir = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([string]$env:WATT_AGENT_DIR)) } catch { $global:WattAgentDir = '' }
+}
+Remove-Item Env:WATT_AGENT_DIR -ErrorAction SilentlyContinue
+if ($global:WattAgentDir) { $global:WattAgentFile = Join-Path $global:WattAgentDir ('.watt-agent-' + $global:WattNonce) } else { $global:WattAgentFile = '' }
+# The agent line Enter is about to accept (its exact text), and the built-in history id baseline taken with it.
+$global:WattPendingAgent = $null
+$global:WattPendingBase = 0
 $global:WattEsc = [string][char]27
 $global:WattBs = [string][char]92
 $global:WattTerm = $global:WattEsc + $global:WattBs
@@ -62,6 +73,86 @@ function global:_WattFileUrlPath([string]$p) {
 
 # Hello values lose ';' and control bytes, like _watt_hello.
 function global:_WattText([string]$v) { ($v -replace '[\x00-\x1f;]', '') }
+
+# Peek at this level's agent-history marker (exact own file, no directory scan): returns the armed command with
+# trailing CR/LF stripped, or nothing when there is no matching marker. Never consumes it.
+function global:_WattMarkerPeek {
+  if (-not $global:WattAgentFile) { return }
+  try {
+    if (-not (Test-Path -LiteralPath $global:WattAgentFile)) { return }
+    $text = [System.IO.File]::ReadAllText($global:WattAgentFile, [System.Text.Encoding]::UTF8)
+    if (-not $text) { return }
+    $nl = $text.IndexOf("`n")
+    if ($nl -lt 0) { return }
+    if ($text.Substring(0, $nl) -ne $global:WattNonce) { return }
+    ($text.Substring($nl + 1) -replace '[\r\n]+$', '')
+  } catch {}
+}
+
+# Take the marker: peek, then always delete the file, so a stale marker can never suppress a later user line.
+# Returns the armed command or nothing.
+function global:_WattMarkerTake {
+  $cmd = _WattMarkerPeek
+  try {
+    if ($global:WattAgentFile) { [System.IO.File]::Delete($global:WattAgentFile) }
+  } catch {}
+  $cmd
+}
+
+# Remove the pending agent line from the built-in Get-History list (ids above the Enter-time baseline whose text
+# matches exactly) and reset the pending state. Does not consume the marker file: when _WattCheckPrompt calls this
+# from the Enter handler, a freshly armed marker for the current line must survive until the history handler takes
+# it at accept. Writes nothing; callers keep $?/$LASTEXITCODE as captured.
+function global:_WattCleanupPending {
+  try {
+    if ($global:WattPendingAgent) {
+      $target = $global:WattPendingAgent
+      foreach ($h in @(Microsoft.PowerShell.Core\Get-History)) {
+        if ($h.Id -gt $global:WattPendingBase -and $h.CommandLine -eq $target) {
+          try { Microsoft.PowerShell.Core\Clear-History -Id $h.Id -ErrorAction SilentlyContinue } catch {}
+        }
+      }
+    }
+  } catch {}
+  $global:WattPendingAgent = $null
+  $global:WattPendingBase = 0
+}
+
+# The user's own AddToHistoryHandler (captured when our wrapper is installed) and our wrapper delegate itself.
+$global:WattUserHist = $null
+$global:WattHistDelegate = $null
+
+# Reassert our AddToHistoryHandler wrapper: PSReadLine applies it to every accepted line, so an armed agent line
+# (exact marker match) is kept out of the PSReadLine history file, and anything else goes to the user's handler
+# (or the default save) with its result passed through unchanged. Guarded: old PSReadLine without the option
+# keeps working, just without file suppression.
+function global:_WattAssertHistHandler {
+  try {
+    $cur = (Get-PSReadLineOption).AddToHistoryHandler
+    if ($null -ne $cur -and [object]::ReferenceEquals($cur, $global:WattHistDelegate)) { return }
+    $global:WattUserHist = $cur
+    $wrapper = {
+      param([string]$line)
+      $armed = _WattMarkerTake
+      if ($null -ne $armed -and $armed -eq $line) { return $false }
+      try {
+        if ($global:WattUserHist -is [System.Management.Automation.ScriptBlock]) {
+          $res = & $global:WattUserHist $line
+          if ($null -eq $res) { return $true }
+          return $res
+        }
+        if ($null -ne $global:WattUserHist) {
+          $res = $global:WattUserHist.Invoke($line)
+          if ($null -eq $res) { return $true }
+          return $res
+        }
+      } catch { return $true }
+      return $true
+    }
+    Set-PSReadLineOption -AddToHistoryHandler $wrapper
+    $global:WattHistDelegate = (Get-PSReadLineOption).AddToHistoryHandler
+  } catch {}
+}
 
 # True when PSReadLine would keep the buffer open for more input (unterminated string/block/pipe). This approximates
 # PSReadLine's ValidateAndAcceptLine decision with the parser's error ids (probed in pwsh 7.6.9 and 5.1).
@@ -132,6 +223,7 @@ function global:prompt {
     $nonce = $global:WattNonce
     # PSReadLine can lose the Enter binding after integration (see _WattBindEnter).
     $null = _WattBindEnter
+    $null = _WattAssertHistHandler
     if ($global:WattRan) {
       $global:WattRan = $false
       $code = 0
@@ -139,8 +231,15 @@ function global:prompt {
       $global:WattNoOp = $false
       _WattOsc ("133;D;n=$nonce;exit=$code;ps=$code")
     }
+    # Built-in history cleanup for the agent line that just ran. $ok/$lec are already captured above, and this
+    # writes nothing, so the user's $?/$LASTEXITCODE and the D just emitted stand. Then clear any leftover marker
+    # (e.g. the PSReadLine duplicate-consecutive bypass never calls the history handler): safe here, between
+    # commands, before any new agent marker is armed.
+    $null = _WattCleanupPending
+    $null = _WattMarkerTake
     _WattCwdOsc
     $text = [string](& $global:WattOrigPrompt)
+    $null = _WattAssertHistHandler
   } finally {
     $global:WattInPrompt = $false
   }
@@ -157,6 +256,9 @@ $global:WattPromptBlock = (Get-Item -Path Function:\prompt).ScriptBlock
 function global:_WattCheckPrompt {
   $cur = (Get-Item -Path Function:\prompt -ErrorAction SilentlyContinue).ScriptBlock
   if ([object]::ReferenceEquals($cur, $global:WattPromptBlock)) { return }
+  # The wrapper prompt will not run for the pending line, so clean its previous history entry here, before the new
+  # line. Never consume the marker: the Enter handler may already have armed one for the current line.
+  $null = _WattCleanupPending
   if ($global:WattRan) {
     $global:WattRan = $false
     $global:WattNoOp = $false
@@ -210,15 +312,26 @@ function global:_WattBindEnter {
 # record never closes). It is accepted with AcceptLine instead: PowerShell prints its ParserError and draws the prompt, so
 # the record closes through the normal D.
 $global:WattEnter = {
+  $null = _WattAssertHistHandler
   _WattCheckPrompt
   $line = $null
   $cursor = $null
   [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
   $parseError = $false
+  $global:WattPendingAgent = $null
   if (-not [string]::IsNullOrWhiteSpace($line)) {
     if (_WattIncomplete $line) {
       _WattOsc ('133;P;n=' + $global:WattNonce + ';k=s')
     } else {
+      # Peek (never consume) the agent marker: an exact match arms the prompt-time built-in-history cleanup with
+      # the current Get-History id baseline. The marker itself is consumed by the history handler at accept.
+      $armed = _WattMarkerPeek
+      if ($null -ne $armed -and $armed -eq $line) {
+        $global:WattPendingAgent = $line
+        $base = 0
+        try { foreach ($h in @(Microsoft.PowerShell.Core\Get-History)) { if ($h.Id -gt $base) { $base = $h.Id } } } catch {}
+        $global:WattPendingBase = $base
+      }
       $parseError = _WattParseError $line
       $global:WattParseError = $parseError
       $global:WattRan = $true

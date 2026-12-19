@@ -78,6 +78,8 @@ pub enum SubmitError {
     /// The shell on top is not the one the command was approved for (it exited, or another shell started). Nothing was
     /// written.
     LocationChanged,
+    /// The agent-history marker for this submit could not be written. Nothing was written and no state changed.
+    HistoryMarker,
 }
 
 impl std::fmt::Display for SubmitError {
@@ -95,6 +97,7 @@ impl std::fmt::Display for SubmitError {
                 f,
                 "the shell you were working in has changed (it exited or another shell started); the command was not run. If the shell exited, nothing more can run in it: tell the user to click the \"Start new session\" button in the input bar, and do not retry. Otherwise check the screen and decide again"
             ),
+            SubmitError::HistoryMarker => write!(f, "could not write the shell-history marker; nothing was sent"),
         }
     }
 }
@@ -218,8 +221,8 @@ impl Session {
         }
         let (wtx, wrx) = mpsc::channel::<WriteCmd>();
         {
-            let s = shared.clone();
-            thread::Builder::new().name("pty-writer".into()).spawn(move || run_writer(wrx, writer, s))?;
+            let (s, dir) = (shared.clone(), shim_dir.clone());
+            thread::Builder::new().name("pty-writer".into()).spawn(move || run_writer(wrx, writer, s, dir))?;
         }
 
         Ok(Session {
@@ -449,7 +452,14 @@ impl Session {
             Ok(nonce) => nonce,
             Err(e) => return self.abort(format!("no random bytes for the nonce: {e}"), family, true),
         };
-        let lines = match inject::blob_lines(&nonce, &sh) {
+        // Only a local nested shell (see Core::next_level_is_local) learns the shim dir, so agent commands there
+        // can be kept out of its history. A remote shell gets no path and stays uncovered.
+        let agent_dir = if self.shared.lock().next_level_is_local() {
+            Some(self.shim_dir.as_path())
+        } else {
+            None
+        };
+        let lines = match inject::blob_lines(&nonce, &sh, agent_dir) {
             Ok(lines) => lines,
             Err(e) => return self.abort(e.to_string(), family, true),
         };
@@ -774,6 +784,9 @@ fn shell_command(shim_dir: &Path, nonce: &str, cfg: &SpawnConfig) -> io::Result<
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("WATT_NONCE", nonce);
+    // The shim dir, base64 (backslashes/spaces make a plain env value awkward to carry); integration.ps1 decodes
+    // and removes it. Names the agent-history marker files for the local level.
+    cmd.env("WATT_AGENT_DIR", inject::path_base64(shim_dir));
     if let Some(histfile) = &cfg.histfile {
         cmd.env("WATT_HISTFILE", histfile);
     }
@@ -811,7 +824,9 @@ fn pwsh_load_command(script: &Path) -> String {
 }
 
 /// Serializes writes to the PTY. Gate check and Submitted transition happen under the core lock, then the bytes go out.
-fn run_writer(rx: Receiver<WriteCmd>, mut writer: Box<dyn Write + Send>, shared: Arc<Shared>) {
+/// `shim_dir` is the session's shim directory, home of the agent-history marker files a local `Source::Agent`
+/// submit arms before its bytes go out.
+fn run_writer(rx: Receiver<WriteCmd>, mut writer: Box<dyn Write + Send>, shared: Arc<Shared>, shim_dir: PathBuf) {
     for cmd in rx {
         match cmd {
             WriteCmd::User { bytes, reply } => {
@@ -829,6 +844,10 @@ fn run_writer(rx: Receiver<WriteCmd>, mut writer: Box<dyn Write + Send>, shared:
                 let _ = write_all(&mut writer, &bytes);
             }
             WriteCmd::Submit { source, text, expected_level, reply } => {
+                // `armed` is the nonce whose history marker was written for this submit, cleared again if the PTY
+                // write fails. The marker is armed only after every submit check passes, only for an agent submit
+                // on a local top level, and before `begin_submit`/PTY bytes: a marker write failure refuses the
+                // submit with no state change and nothing written.
                 let prepared = {
                     let mut core = shared.lock();
                     if core.desynced() {
@@ -843,9 +862,21 @@ fn run_writer(rx: Receiver<WriteCmd>, mut writer: Box<dyn Write + Send>, shared:
                                 Err(SubmitError::MultiLineAtBash)
                             }
                             InputState::Prompt => {
+                                let mut armed = None;
+                                if matches!(source, Source::Agent { .. }) && core.top_local() {
+                                    let nonce = core.top_nonce().to_string();
+                                    let clean = text.replace('\x1b', "");
+                                    match shim::write_marker(&shim_dir, &nonce, &clean) {
+                                        Ok(()) => armed = Some(nonce),
+                                        Err(_) => {
+                                            let _ = reply.send(Err(SubmitError::HistoryMarker));
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let bytes = encode_submit(&text, core.bracketed_paste());
                                 core.begin_submit(Some((source, Some(text))));
-                                Ok(bytes)
+                                Ok((bytes, armed))
                             }
                             other => Err(SubmitError::NotAtPrompt(other)),
                         }
@@ -855,7 +886,15 @@ fn run_writer(rx: Receiver<WriteCmd>, mut writer: Box<dyn Write + Send>, shared:
                     shared.flush();
                 }
                 let result = match prepared {
-                    Ok(bytes) => write_all(&mut writer, &bytes).map_err(|_| SubmitError::Closed),
+                    Ok((bytes, armed)) => {
+                        let written = write_all(&mut writer, &bytes).map_err(|_| SubmitError::Closed);
+                        if written.is_err()
+                            && let Some(nonce) = armed
+                        {
+                            let _ = shim::clear_marker(&shim_dir, &nonce);
+                        }
+                        written
+                    }
                     Err(e) => Err(e),
                 };
                 let _ = reply.send(result);
