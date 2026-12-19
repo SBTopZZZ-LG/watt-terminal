@@ -93,18 +93,18 @@ export interface BackgroundAttention {
 }
 
 /**
- * The background chat the toast names: the first non-shown chat in `order` with an approval badge, else the first with
- * a question badge. Null when no background chat waits. The shown chat's own cards have their toasts already, so it is
- * never named.
+ * The background chat the toast names: the first non-shown chat in `slots` with an approval badge, else the first with
+ * a question badge. Null slots (a closed chat's freed number) are skipped. Null when no background chat waits. The
+ * shown chat's own cards have their toasts already, so it is never named.
  */
 export function backgroundAttention(
-  order: readonly string[],
+  slots: readonly (string | null)[],
   records: ReadonlyMap<string, ChatRecord>,
   shown: string,
 ): BackgroundAttention | null {
   let question: BackgroundAttention | null = null;
-  for (const id of order) {
-    if (id === shown) {
+  for (const id of slots) {
+    if (id === null || id === shown) {
       continue;
     }
     const record = records.get(id);
@@ -113,10 +113,10 @@ export function backgroundAttention(
     }
     const badges = chatBadges(record);
     if (badges.approval) {
-      return { chatId: id, label: chatLabel(order, id), kind: 'approval' };
+      return { chatId: id, label: chatLabel(slots, id), kind: 'approval' };
     }
     if (question === null && badges.question) {
-      question = { chatId: id, label: chatLabel(order, id), kind: 'question' };
+      question = { chatId: id, label: chatLabel(slots, id), kind: 'question' };
     }
   }
   return question;
@@ -132,12 +132,41 @@ export function chatBadges(record: Pick<ChatRecord, 'transcript'>): ChatBadges {
 }
 
 /**
- * "Chat N": N is the chat's place in `order`, the ids of every chat made in this page, in creation order (`main` first). A
- * number does not move when another chat closes, so a chat keeps its name for as long as the page lives.
+ * "Chat N": N is the chat's slot in `slots` (index + 1; `main` first in slot 0). Slots are the display numbers, not the
+ * backend ids: a closed chat's slot is freed (`null`, see releaseChat) and the next new chat reuses the lowest free
+ * slot (see placeChat), while every chat that stays keeps its slot and so its name.
  */
-export function chatLabel(order: readonly string[], id: string): string {
-  const at = order.indexOf(id);
+export function chatLabel(slots: readonly (string | null)[], id: string): string {
+  const at = slots.indexOf(id);
   return at === -1 ? 'Chat' : `Chat ${at + 1}`;
+}
+
+/**
+ * The slots with `id` placed in the lowest free (`null`) slot from index 1 on, else appended. Slot 0 is reserved for
+ * main (Chat 1) and is never reused. Returns a new array; `slots` is unchanged.
+ */
+export function placeChat(slots: readonly (string | null)[], id: string): (string | null)[] {
+  const at = slots.indexOf(null, 1);
+  if (at === -1) {
+    return [...slots, id];
+  }
+  const next = [...slots];
+  next[at] = id;
+  return next;
+}
+
+/**
+ * The slots with `id`'s slot freed (`null`), so the next new chat can reuse that number. The other chats keep their
+ * slots and numbers. Returns a new array; `slots` is unchanged. An unknown id leaves the slots as they were.
+ */
+export function releaseChat(slots: readonly (string | null)[], id: string): (string | null)[] {
+  const at = slots.indexOf(id);
+  if (at === -1) {
+    return [...slots];
+  }
+  const next = [...slots];
+  next[at] = null;
+  return next;
 }
 
 /** The chat shown after `closedId` closes: its right neighbour in `ids` (the strip's order), else its left one. Null when none is left. */

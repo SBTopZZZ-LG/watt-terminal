@@ -41,18 +41,18 @@ interface TabButtonProps {
   canClose: boolean;
   /** The active chat: a dot marks a terminal visible to it. */
   chatId: string;
-  /** Every chat made here, in creation order (the names of the chats, see chats.ts). */
-  chatOrder: readonly string[];
+  /** The chats by slot: slot index + 1 is the chat's display number, `null` a closed chat's freed slot (see chats.ts). */
+  chatSlots: readonly (string | null)[];
   onKeyDown: (e: KeyboardEvent<HTMLButtonElement>, id: string) => void;
 }
 
-function TabButton({ tab, selected, canClose, chatId, chatOrder, onKeyDown }: TabButtonProps) {
+function TabButton({ tab, selected, canClose, chatId, chatSlots, onKeyDown }: TabButtonProps) {
   const s = useSyncExternalStore(tab.subscribe, tab.getSnapshot);
   const label = tabs.label(tab.id) ?? '';
   const ended = effectiveState(s.input) === 'exited';
   const visible = isOwnedByChat(s.owner, chatId);
   // A terminal another chat sees: a muted dot, with that chat's name. An owner that is not a chat made here is not named.
-  const otherName = s.owner !== null && !visible && chatOrder.includes(s.owner) ? chatLabel(chatOrder, s.owner) : null;
+  const otherName = s.owner !== null && !visible && chatSlots.includes(s.owner) ? chatLabel(chatSlots, s.owner) : null;
   // The agent holds this terminal's shell (its turn runs a command here, or it is about to): the tab pulses.
   const controlling = borderActive(s.agentControl);
   const signal = s.signal;
@@ -108,8 +108,8 @@ export interface TabStripProps {
   newTabsVisible: boolean;
   /** The active chat. Its visible terminals get the dot, and "+" assigns to it. */
   chatId: string;
-  /** Every chat made here, in creation order: a terminal another chat sees is named by it. */
-  chatOrder: readonly string[];
+  /** The chats by slot (`null` for a closed chat's freed number): a terminal another chat sees is named by it. */
+  chatSlots: readonly (string | null)[];
 }
 
 /**
@@ -118,7 +118,7 @@ export interface TabStripProps {
  * between tabs, as the WAI-ARIA tabs pattern gives them. A vertical wheel scrolls the row sideways. Right-click (or the Menu
  * key) opens the tab's menu (see ContextMenu.tsx).
  */
-export function TabStrip({ newTabsVisible, chatId, chatOrder }: TabStripProps) {
+export function TabStrip({ newTabsVisible, chatId, chatSlots }: TabStripProps) {
   const { ids, activeId } = useSyncExternalStore(tabs.subscribeStore, tabs.getSnapshot);
   const scroller = useRef<HTMLDivElement>(null);
   const full = tabLimitReached(ids.length);
@@ -169,7 +169,7 @@ export function TabStrip({ newTabsVisible, chatId, chatOrder }: TabStripProps) {
         {ids.map((id) => {
           const tab = tabs.get(id);
           return tab === undefined ? null : (
-            <TabButton key={id} tab={tab} selected={id === activeId} canClose={ids.length > 1} chatId={chatId} chatOrder={chatOrder} onKeyDown={onKeyDown} />
+            <TabButton key={id} tab={tab} selected={id === activeId} canClose={ids.length > 1} chatId={chatId} chatSlots={chatSlots} onKeyDown={onKeyDown} />
           );
         })}
       </div>

@@ -10,7 +10,9 @@ import {
   chatSwitchRefusal,
   emptyRecord,
   nextActiveAfterClose,
+  placeChat,
   reduceBackgroundEvent,
+  releaseChat,
   restoredChatOrder,
   restoredChats,
 } from './chats';
@@ -140,6 +142,15 @@ describe('backgroundAttention', () => {
     ]);
     expect(backgroundAttention(['main', 'c2', 'c3'], r, 'main')).toEqual({ chatId: 'c2', label: 'Chat 2', kind: 'question' });
   });
+
+  it('skips null slots (a closed chat\'s freed number) and numbers by slot', () => {
+    const r = records([
+      ['c3', approval('a3')],
+      ['c4', question('q4')],
+    ]);
+    expect(backgroundAttention(['main', null, 'c3', 'c4'], r, 'main')).toEqual({ chatId: 'c3', label: 'Chat 3', kind: 'approval' });
+    expect(backgroundAttention(['main', null, null], r, 'main')).toBeNull();
+  });
 });
 
 describe('chatLabel', () => {
@@ -152,6 +163,73 @@ describe('chatLabel', () => {
 
   it('falls back to a plain name for an unknown id', () => {
     expect(chatLabel(order, 'nope')).toBe('Chat');
+  });
+
+  it('numbers by slot when there are null holes from closed chats', () => {
+    const slots = ['main', null, 'c3'];
+    expect(chatLabel(slots, 'main')).toBe('Chat 1');
+    expect(chatLabel(slots, 'c3')).toBe('Chat 3');
+    expect(chatLabel(slots, 'c2')).toBe('Chat');
+  });
+});
+
+describe('placeChat / releaseChat', () => {
+  it('appends when no slot is free, main first', () => {
+    expect(placeChat(['main'], 'c2')).toEqual(['main', 'c2']);
+    expect(placeChat(['main', 'c2'], 'c3')).toEqual(['main', 'c2', 'c3']);
+  });
+
+  it('reuses Chat 2 after it closes, even with Chat 3 present, and survivors keep their numbers', () => {
+    let slots = placeChat(placeChat(['main'], 'c2'), 'c3');
+    slots = releaseChat(slots, 'c2');
+    expect(slots).toEqual(['main', null, 'c3']);
+    expect(chatLabel(slots, 'c3')).toBe('Chat 3');
+    slots = placeChat(slots, 'c4');
+    expect(slots).toEqual(['main', 'c4', 'c3']);
+    expect(chatLabel(slots, 'c4')).toBe('Chat 2');
+    expect(chatLabel(slots, 'c3')).toBe('Chat 3');
+    expect(chatLabel(slots, 'main')).toBe('Chat 1');
+  });
+
+  it('uses the lowest free slot when several are free', () => {
+    const slots = placeChat(['main', null, 'c3', null], 'c4');
+    expect(slots).toEqual(['main', 'c4', 'c3', null]);
+    expect(placeChat(slots, 'c5')).toEqual(['main', 'c4', 'c3', 'c5']);
+  });
+
+  it('never reuses slot 0 (main / Chat 1)', () => {
+    expect(placeChat([null, 'c2'], 'c3')).toEqual([null, 'c2', 'c3']);
+    expect(chatLabel(placeChat([null, 'c2'], 'c3'), 'c3')).toBe('Chat 3');
+  });
+
+  it('keeps survivors in place when a middle chat closes', () => {
+    const slots = releaseChat(['main', 'c2', 'c3', 'c4'], 'c3');
+    expect(slots).toEqual(['main', 'c2', null, 'c4']);
+    expect(chatLabel(slots, 'c4')).toBe('Chat 4');
+    expect(chatLabel(slots, 'c2')).toBe('Chat 2');
+  });
+
+  it('leaves the slots unchanged for an unknown release, and does not mutate its input', () => {
+    const slots = ['main', 'c2'];
+    expect(releaseChat(slots, 'nope')).toEqual(['main', 'c2']);
+    const placed = placeChat(slots, 'c3');
+    const released = releaseChat(slots, 'c2');
+    expect(slots).toEqual(['main', 'c2']);
+    expect(placed).not.toBe(slots);
+    expect(released).not.toBe(slots);
+  });
+
+  it('repeats the reuse over a close/new sequence', () => {
+    let slots: (string | null)[] = ['main'];
+    slots = placeChat(slots, 'c2'); // Chat 2
+    slots = placeChat(slots, 'c3'); // Chat 3
+    slots = releaseChat(slots, 'c2'); // Chat 2 free
+    slots = placeChat(slots, 'c4'); // Chat 2 again
+    slots = releaseChat(slots, 'c4'); // Chat 2 free again
+    slots = placeChat(slots, 'c5'); // Chat 2 again
+    expect(slots).toEqual(['main', 'c5', 'c3']);
+    expect(chatLabel(slots, 'c5')).toBe('Chat 2');
+    expect(chatLabel(slots, 'c3')).toBe('Chat 3');
   });
 });
 
