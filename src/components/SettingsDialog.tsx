@@ -7,7 +7,9 @@ import { defaultDraft, draftFromLimits, isLimitsDirty, limitsInput } from '../li
 import type { LimitsDraft } from '../lib/limitsForm';
 import {
   buildSaveInput,
+  carriedDefault,
   chatHost,
+  defaultModelKey,
   draftFromPreset,
   draftFromProvider,
   draftNew,
@@ -78,6 +80,8 @@ export interface EditorState {
   tests: Record<string, TestState>;
   askDelete: boolean;
   askDiscard: boolean;
+  /** The saved models changed in the background (a model refresh) while a dirty draft was open: not editable. */
+  stale: boolean;
 }
 
 /**
@@ -125,6 +129,7 @@ function newEditor(forId: string | null, draft: ProviderDraft, saved: ProviderDr
     tests: {},
     askDelete: false,
     askDiscard: false,
+    stale: false,
   };
 }
 
@@ -501,6 +506,13 @@ export interface SettingsDialogProps {
    * leaves focus alone.
    */
   focusModel?: boolean;
+  /**
+   * Bumped by the caller when the saved settings changed in the background (a model refresh): the dialog refetches
+   * the settings while open. A clean editor is rebuilt, a dirty one is marked stale. Absent: never refetched.
+   */
+  reloadToken?: number;
+  /** A request to switch to a tab (the "Models refreshed" toast asks for Models), bumped by token. */
+  tabRequest?: { tab: string; token: number };
   onClose(): void;
   /** A change was saved: the caller refreshes the status (the chip shows the default model). */
   onChanged(): void;
@@ -536,7 +548,7 @@ export interface SettingsDialogProps {
  * and goes back to where it was on close. Esc closes; a click on the backdrop closes. Unsaved changes are asked about
  * before they are dropped.
  */
-export function SettingsDialog({ focusModel, onClose, onChanged, onViewLoaded, hideMarks, onHideMarksChange, queueMode, onQueueModeChange, thinkingMode, onThinkingModeChange, suggestPrompts, onSuggestPromptsChange, notifications, onNotificationsChange, devtools, onDevtoolsChange, newTabsVisible, onNewTabsVisibleChange }: SettingsDialogProps) {
+export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, onChanged, onViewLoaded, hideMarks, onHideMarksChange, queueMode, onQueueModeChange, thinkingMode, onThinkingModeChange, suggestPrompts, onSuggestPromptsChange, notifications, onNotificationsChange, devtools, onDevtoolsChange, newTabsVisible, onNewTabsVisibleChange }: SettingsDialogProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   // The card's element, kept as state as well: the sheets draw into it, so they render once it exists.
@@ -675,6 +687,65 @@ export function SettingsDialog({ focusModel, onClose, onChanged, onViewLoaded, h
   // A save in flight: closing now would offer to discard a change that is being saved, and would drop its result. Esc, the
   // backdrop and Close are ignored until it settles.
   const saving = editor?.saving === true || approvalSaving || limitsSaving;
+
+  // A tab request (the "Models refreshed" toast asks for Models): switch when its token changes. The token seen at
+  // mount counts as seen, so a dialog that opens on Models does not switch again; a bump while open does.
+  const tabRequestSeen = useRef(tabRequest?.token ?? 0);
+  useEffect(() => {
+    if (tabRequest === undefined || tabRequest.token === tabRequestSeen.current) {
+      return;
+    }
+    tabRequestSeen.current = tabRequest.token;
+    setTab(tabRequest.tab);
+  }, [tabRequest]);
+
+  // The settings changed in the background (a model refresh bumped reloadToken): refetch them while open. Not while
+  // anything is busy: the effect reruns when the busy flags clear, and then the pending token is handled. A clean
+  // editor is rebuilt from the fresh provider (its fetch note and tests kept); a dirty one keeps its draft and is
+  // marked stale; a new-provider editor is untouched. Approval/limits drafts and the limit text are never clobbered.
+  const reloadHandled = useRef(reloadToken ?? 0);
+  const fetchBusy =
+    saving ||
+    editor?.fetching === true ||
+    defaults.busy ||
+    limit.busy ||
+    recovery.busy !== null ||
+    integrationSave.busy ||
+    deniedSave.busy;
+  useEffect(() => {
+    if (reloadToken === undefined || reloadToken === reloadHandled.current || load.kind !== 'ready' || fetchBusy) {
+      return;
+    }
+    const token = reloadToken;
+    let live = true;
+    api.getSettings().then(
+      (v) => {
+        if (!live) {
+          return;
+        }
+        reloadHandled.current = token;
+        setLoad({ kind: 'ready', view: v });
+        setEditor((cur) => {
+          if (cur === null || cur.forId === null) {
+            return cur;
+          }
+          if (isDirty(cur.draft, cur.saved)) {
+            return { ...cur, stale: true };
+          }
+          const provider = v.settings.providers.find((p) => p.id === cur.forId);
+          if (provider === undefined) {
+            return null;
+          }
+          const draft = draftFromProvider(provider, v.secrets[cur.forId]);
+          return { ...newEditor(cur.forId, draft, draft), fetchNote: cur.fetchNote, tests: cur.tests };
+        });
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [reloadToken, load.kind, fetchBusy]);
 
   const requestClose = () => {
     if (saving) {
@@ -905,10 +976,19 @@ export function SettingsDialog({ focusModel, onClose, onChanged, onViewLoaded, h
   const saveInFlight = useRef(false);
 
   const save = () => {
-    if (view === null || editor === null || editor.saving || saveInFlight.current) {
+    if (view === null || editor === null || editor.saving || editor.stale || saveInFlight.current) {
       return;
     }
     const input = buildSaveInput(editor.draft);
+    // An existing provider: send the models as loaded (the backend refuses if they changed in the background) and
+    // carry a renamed default model's reference in the same save.
+    if (editor.forId !== null && editor.saved !== null) {
+      input.base_models = buildSaveInput(editor.saved).provider.models;
+      const carried = carriedDefault(editor.saved, editor.draft, editor.forId, view.settings.default_model);
+      if (carried !== undefined) {
+        input.default_model = carried;
+      }
+    }
     const id = input.provider.id;
     saveInFlight.current = true;
     setAskClose(false);
@@ -936,7 +1016,7 @@ export function SettingsDialog({ focusModel, onClose, onChanged, onViewLoaded, h
   };
 
   const deleteProvider = () => {
-    if (editor === null || editor.forId === null) {
+    if (editor === null || editor.forId === null || editor.stale) {
       return;
     }
     const id = editor.forId;
@@ -953,7 +1033,7 @@ export function SettingsDialog({ focusModel, onClose, onChanged, onViewLoaded, h
   };
 
   const fetchModels = () => {
-    if (editor === null || editor.forId === null) {
+    if (editor === null || editor.forId === null || editor.stale) {
       return;
     }
     const id = editor.forId;
@@ -979,7 +1059,7 @@ export function SettingsDialog({ focusModel, onClose, onChanged, onViewLoaded, h
   };
 
   const testModel = (modelId: string) => {
-    if (editor === null || editor.forId === null) {
+    if (editor === null || editor.forId === null || editor.stale) {
       return;
     }
     const id = editor.forId;
@@ -1113,9 +1193,10 @@ export function SettingsDialog({ focusModel, onClose, onChanged, onViewLoaded, h
       problems: validateDraft(editor.draft, takenIds),
       takenIds,
       locked,
+      stale: editor.stale,
       saving: editor.saving,
       saveError: editor.saveError,
-      defaultModelId: ownsDefault ? defaultModel.model_id : null,
+      defaultModelKey: defaultModelKey(editor.saved, editor.forId, defaultModel),
       defaultVariantId: ownsDefault ? (defaultModel.variant ?? null) : null,
       fetching: editor.fetching,
       fetchNote: editor.fetchNote,

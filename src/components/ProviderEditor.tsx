@@ -4,18 +4,20 @@ import { secretStoreShortName } from '../lib/platform';
 import {
   SAMPLING_KEYS,
   SAMPLING_LABELS,
-  emptySampling,
   hasProblems,
   hostChangeNotice,
   isAutoTicked,
   isDirty,
   isLocalHttp,
+  modelSourceLabel,
   modelsUrlFor,
   newHeaderDraft,
+  newModelDraft,
   newVariantDraft,
   renameHeader,
   toggleSecret,
   withId,
+  withModelId,
   withName,
 } from '../lib/settingsForm';
 import type { DraftProblems, HeaderDraft, ModelDraft, ProviderDraft, VariantDraft } from '../lib/settingsForm';
@@ -35,10 +37,15 @@ export interface ProviderEditorProps {
   takenIds: readonly string[];
   /** The settings file is broken: nothing here can change. */
   locked: boolean;
+  /**
+   * The saved models changed in the background while this editor was open (a model refresh): the draft is not
+   * editable and Save/Delete/Fetch/Test are disabled. Cancel still works. Reopening the provider starts fresh.
+   */
+  stale?: boolean;
   saving: boolean;
   saveError: string | null;
-  /** The id of this provider's model that is the default, if any. It cannot be removed. */
-  defaultModelId: string | null;
+  /** The key of this provider's model that is the default, if any. It cannot be removed; renames keep it. */
+  defaultModelKey: string | null;
   /**
    * The variant of the default model, when this provider holds it. That manual variant cannot be removed: choose
    * another default variant first. Null when this provider does not hold the default model, or the base model runs.
@@ -152,7 +159,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
   // A provider not saved yet is pending even when untouched: fetch, test and save all wait for its first save.
   const pending = draft.isNew || dirty;
   const busy = p.saving || p.fetching;
-  const off = p.locked || busy;
+  const off = p.locked || busy || p.stale === true;
   const set = (patch: Partial<ProviderDraft>) => p.onChange({ ...draft, ...patch });
 
   // Fetching and testing work on the saved provider, so they need it saved and unchanged.
@@ -182,23 +189,18 @@ export function ProviderEditor(p: ProviderEditorProps) {
     if (newModelId === '' || newModelTaken) {
       return;
     }
-    set({
-      models: [
-        ...draft.models,
-        { id: newModelId, source: 'custom', context_limit: '', provider_context: null, variants: [], sampling: emptySampling() },
-      ],
-    });
+    set({ models: [...draft.models, newModelDraft(newModelId)] });
     setNewModel('');
   };
 
-  const setModel = (modelId: string, patch: (m: ModelDraft) => ModelDraft) =>
-    set({ models: draft.models.map((m) => (m.id === modelId ? patch(m) : m)) });
+  const setModel = (modelKey: string, patch: (m: ModelDraft) => ModelDraft) =>
+    set({ models: draft.models.map((m) => (m.key === modelKey ? patch(m) : m)) });
 
-  const setVariant = (modelId: string, key: string, patch: Partial<VariantDraft>) =>
-    setModel(modelId, (m) => ({ ...m, variants: m.variants.map((v) => (v.key === key ? { ...v, ...patch } : v)) }));
+  const setVariant = (modelKey: string, key: string, patch: Partial<VariantDraft>) =>
+    setModel(modelKey, (m) => ({ ...m, variants: m.variants.map((v) => (v.key === key ? { ...v, ...patch } : v)) }));
 
-  const removeVariant = (modelId: string, key: string) =>
-    setModel(modelId, (m) => ({ ...m, variants: m.variants.filter((v) => v.key !== key) }));
+  const removeVariant = (modelKey: string, key: string) =>
+    setModel(modelKey, (m) => ({ ...m, variants: m.variants.filter((v) => v.key !== key) }));
 
   return (
     <section className="settings-editor" aria-label={draft.isNew ? 'New provider' : `Provider ${draft.name}`}>
@@ -206,6 +208,11 @@ export function ProviderEditor(p: ProviderEditorProps) {
         <div className="settings-editor-head">
           <span className="settings-unsaved">Unsaved changes</span>
         </div>
+      )}
+      {p.stale === true && (
+        <p className="settings-warn" role="status">
+          The models changed in the background. Close and reopen this provider to edit the saved settings.
+        </p>
       )}
 
       <div className="settings-fields">
@@ -463,14 +470,32 @@ export function ProviderEditor(p: ProviderEditorProps) {
         {draft.models.length === 0 && <p className="settings-hint">No models yet. Fetch the list, or add one by id.</p>}
         <ul className="settings-models">
           {draft.models.map((m) => {
-            const isDefault = p.defaultModelId === m.id;
-            const error = p.problems.models[m.id];
+            const isDefault = p.defaultModelKey !== null && m.key === p.defaultModelKey;
+            const error = p.problems.models[m.key];
             const manualIds = new Set(m.variants.filter((v) => v.source === 'manual').map((v) => v.id.trim()));
             return (
-              <li key={m.id} className="settings-model">
+              <li key={m.key} className="settings-model">
                 <div className="settings-inline">
-                  <span className="settings-model-id">{m.id}</span>
-                  <span className="settings-tag">{m.source}</span>
+                  <input
+                    type="text"
+                    className="settings-model-id settings-model-id-input"
+                    aria-label={`Model id for ${m.id.trim() || 'new model'}`}
+                    value={m.id}
+                    disabled={off}
+                    spellCheck={false}
+                    aria-invalid={error !== undefined || undefined}
+                    onChange={(e) => p.onChange(withModelId(draft, m.key, e.target.value))}
+                  />
+                  <span
+                    className="settings-tag"
+                    title={
+                      m.source === 'fetched'
+                        ? 'From the provider list. Editing its id makes it Custom.'
+                        : 'Added by hand, or renamed from a fetched model. Refreshes never remove it.'
+                    }
+                  >
+                    {modelSourceLabel(m.source)}
+                  </span>
                   {m.provider_context !== null && (
                     <span className="settings-dim">{`${m.provider_context.toLocaleString('en-US')} context`}</span>
                   )}
@@ -488,9 +513,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                       value={m.context_limit}
                       disabled={off}
                       aria-invalid={error !== undefined || undefined}
-                      onChange={(e) =>
-                        set({ models: draft.models.map((x) => (x.id === m.id ? { ...x, context_limit: e.target.value } : x)) })
-                      }
+                      onChange={(e) => setModel(m.key, (x) => ({ ...x, context_limit: e.target.value }))}
                     />
                   </label>
                   <button
@@ -507,7 +530,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                     disabled={off || isDefault}
                     aria-label={`Remove model ${m.id}`}
                     title={isDefault ? 'This is the default model. Choose another default first.' : 'Remove this model'}
-                    onClick={() => set({ models: draft.models.filter((x) => x.id !== m.id) })}
+                    onClick={() => set({ models: draft.models.filter((x) => x.key !== m.key) })}
                   >
                     Remove
                   </button>
@@ -530,7 +553,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                           disabled={off}
                           spellCheck={false}
                           onChange={(e) =>
-                            setModel(m.id, (x) => ({ ...x, sampling: { ...x.sampling, [key]: e.target.value } }))
+                            setModel(m.key, (x) => ({ ...x, sampling: { ...x.sampling, [key]: e.target.value } }))
                           }
                         />
                       </label>
@@ -581,7 +604,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                                       : undefined
                                   }
                                   spellCheck={false}
-                                  onChange={(e) => setVariant(m.id, v.key, { id: e.target.value })}
+                                  onChange={(e) => setVariant(m.key, v.key, { id: e.target.value })}
                                 />
                               </label>
                               <label className="settings-inline-label">
@@ -592,7 +615,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                                   value={v.label}
                                   disabled={off}
                                   spellCheck={false}
-                                  onChange={(e) => setVariant(m.id, v.key, { label: e.target.value })}
+                                  onChange={(e) => setVariant(m.key, v.key, { label: e.target.value })}
                                 />
                               </label>
                               <label className="settings-inline-label settings-variant-body-label">
@@ -603,7 +626,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                                   disabled={off}
                                   spellCheck={false}
                                   rows={3}
-                                  onChange={(e) => setVariant(m.id, v.key, { body: e.target.value })}
+                                  onChange={(e) => setVariant(m.key, v.key, { body: e.target.value })}
                                 />
                               </label>
                             </div>
@@ -616,7 +639,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                                   ? 'This is the default variant. Choose another default variant first.'
                                   : 'Remove this variant'
                               }
-                              onClick={() => removeVariant(m.id, v.key)}
+                              onClick={() => removeVariant(m.key, v.key)}
                             >
                               Remove
                             </button>
@@ -626,7 +649,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                       })}
                     </ul>
                   )}
-                  <AddVariantForm modelId={m.id} off={off} onAdd={(v) => setModel(m.id, (x) => ({ ...x, variants: [...x.variants, v] }))} />
+                  <AddVariantForm modelId={m.id} off={off} onAdd={(v) => setModel(m.key, (x) => ({ ...x, variants: [...x.variants, v] }))} />
                 </details>
               </li>
             );
@@ -687,7 +710,7 @@ export function ProviderEditorFoot(p: ProviderEditorProps) {
   const dirty = isDirty(draft, p.saved);
   const pending = draft.isNew || dirty;
   const busy = p.saving || p.fetching;
-  const off = p.locked || busy;
+  const off = p.locked || busy || p.stale === true;
   const saveBlocked = off || !pending || hasProblems(p.problems);
   return (
     <div className="settings-editor-foot">

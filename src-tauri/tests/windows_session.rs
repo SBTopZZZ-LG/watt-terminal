@@ -871,6 +871,45 @@ fn watt_histfile_receives_the_session_history() {
     assert!(found, "{} does not contain {marker:?}", path.display());
 }
 
+/// Agent history suppression: a command `run_command` submits (Source::Agent) on the local PowerShell is kept out
+/// of both the PSReadLine history file and the built-in Get-History list, its marker is consumed, and
+/// attribution/exit stay intact. A user command and the exact same text typed by the user are kept exactly once.
+#[test]
+fn agent_command_is_kept_out_of_powershell_history_and_user_same_text_is_kept() {
+    let _g = serial();
+    let s = start("win-agent-hist");
+    wait_prompt(&s);
+    let tag = format!("agentwin{}", std::process::id());
+    let agent_cmd = format!("Write-Output {tag}");
+    let user_cmd = format!("Write-Output userwin{tag}");
+    let tools = SessionTools::new(&s);
+    let RunOutcome::Finished { record } = tools.run_command(&agent_cmd, DEFAULT_RUN_WAIT, None).expect("agent run_command") else {
+        panic!("the agent command did not finish; state={:?}", s.state());
+    };
+    assert_eq!(record.command, agent_cmd);
+    assert_eq!(record.exit_code, Some(0));
+    assert!(record.output.contains(&tag), "output={:?}", record.output);
+    assert!(matches!(record.source, Source::Agent { .. }), "source={:?}", record.source);
+
+    let marker = s.shim_dir().join(format!(".watt-agent-{}", s.nonce()));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap_or_default(), "", "marker not consumed: {}", marker.display());
+
+    let path = history_path("win-agent-hist");
+    run(&s, &user_cmd);
+    // The user line reaching the file proves the file write passed the agent line: it must not be there.
+    let flushed = wait_until(|| std::fs::read_to_string(&path).ok().filter(|t| t.contains(&user_cmd)).map(|_| ())).is_some();
+    assert!(flushed, "{} never received the user command", path.display());
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(!text.contains(&agent_cmd), "agent command reached the PSReadLine history file:\n{text}");
+
+    run(&s, &agent_cmd);
+    let gh = run(&s, "Get-History | Select-Object -ExpandProperty CommandLine");
+    let agent_lines = gh.output.lines().filter(|l| l.trim() == agent_cmd).count();
+    assert_eq!(agent_lines, 1, "Get-History agent lines (only the user's same-text run):\n{}", gh.output);
+    assert!(gh.output.contains(&user_cmd), "Get-History missing the user command:\n{}", gh.output);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A line with a plain syntax error (not incomplete input). PowerShell must run it, print the parser error and draw the
 /// next prompt, so the record closes with a non-zero exit and the next command runs. A line PSReadLine refuses to accept
 /// never closes its record, so run_command would return Running here.

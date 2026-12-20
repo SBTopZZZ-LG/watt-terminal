@@ -4805,6 +4805,11 @@ a {
   overflow-wrap: anywhere;
 }
 
+.settings-model-id-input {
+  width: 220px;
+  max-width: 100%;
+}
+
 /* Variants: the per-model expandable list. Manual rows edit in place; auto rows are read-only. Narrow-safe: the fields
    wrap, and the body scrolls sideways instead of pushing the dialog wider. */
 .settings-variants {
@@ -5933,6 +5938,54 @@ a {
 }
 
 .background-attention-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+/*
+ * The "Models refreshed" toast: a fixed button above the bottom toasts (bottom 124px, above .background-attention
+ * at 78px) and below the approval/question toasts in z. Clicking it opens Settings on the Models tab. No animation,
+ * and it never takes focus on its own.
+ */
+.model-refresh-toast {
+  position: fixed;
+  z-index: 38;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  padding: 8px 12px;
+  border: 1px solid var(--rule-strong);
+  border-left: 2px solid var(--accent);
+  border-radius: 4px;
+  background: var(--panel);
+  box-shadow: 0 4px 16px var(--shadow);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.model-refresh-toast.dock-right {
+  right: 12px;
+  bottom: 124px;
+}
+
+.model-refresh-toast.dock-left {
+  left: 12px;
+  bottom: 124px;
+}
+
+.model-refresh-toast-title {
+  flex: 0 0 auto;
+  color: var(--ink-strong);
+  white-space: nowrap;
+}
+
+.model-refresh-toast-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

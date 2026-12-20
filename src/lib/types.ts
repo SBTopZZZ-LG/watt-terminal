@@ -556,6 +556,8 @@ export interface Settings {
   limits: LimitsSettings;
   mcp: McpSettings;
   agent: AgentSettings;
+  /** Unix seconds of the last successful all-provider model-list refresh. Absent or null when never. */
+  last_models_refresh_at?: number | null;
 }
 
 /** The approval level of an MCP server or of one tool. `never` means the tool is not offered to the model. */
@@ -689,7 +691,31 @@ export interface SaveProviderInput {
   provider: Provider;
   api_key?: string | null;
   header_secrets?: Record<string, string>;
+  /** When set, replaces the default model in this same save (a carried default rename). Absent leaves it alone. */
+  default_model?: ModelRef | null;
+  /** The provider's models as the editor loaded them. When set, the backend refuses if they changed in the background. */
+  base_models?: Model[] | null;
 }
+
+/** One fetched model removed by a refresh because the provider no longer lists it. */
+export interface RemovedModel {
+  provider_id: string;
+  model_id: string;
+}
+
+/** What an all-provider model-list refresh check did (`refresh_models_if_due`). */
+export type ModelRefreshOutcome =
+  | { status: 'busy' }
+  | { status: 'not_due' }
+  | {
+      status: 'refreshed';
+      view: SettingsView;
+      added: number;
+      updated: number;
+      removed: RemovedModel[];
+      complete: boolean;
+      failed_providers: string[];
+    };
 
 export interface ProviderPreset {
   key: string;
@@ -703,6 +729,7 @@ export interface FetchSummary {
   added: number;
   updated: number;
   removed: number;
+  removed_models: RemovedModel[];
   total: number;
 }
 

@@ -27,6 +27,9 @@ If the tool is a built-in one that is missing, the shell may have exited. Then t
 ## settings.json is broken
 `state` says `settings.json: broken`, or that Watt runs on the last working copy. The file is not used as it is saved, and the MCP servers and skill folders may not be what the user expects. Tell the user to open Settings (“AI settings”): it shows the reason and the recovery actions. Do not try to repair settings.json yourself, and do not ask the user to paste its contents.
 
+## A fetched model disappeared, or the default model changed
+Fetched models refresh at most once a day (checked at launch and while Watt is running). A “Fetched” model the provider no longer lists is removed; a “Custom” model never is. If the removed model was the default, the default switches to the first remaining model on the same provider, else to the first model on any provider. A refresh that removes models shows a “Models refreshed” toast naming them; clicking it opens Settings, “Models”. To keep a model through refreshes, add it with “Add custom model” in the provider editor, or edit a fetched model's id there so it becomes “Custom”. “Fetch models” re-reads the provider's list. If a provider's refresh fails, that provider is left unchanged and the refresh is retried at the next check; `state` says when fetched models were last refreshed, and that time only advances when every provider succeeds.
+
 ## The chat has no terminal
 Its transcript says “No terminal is visible to this chat.” Assign one with “Make visible to agent” or “Move to this chat” from a terminal tab's menu, or open a new tab. `list_terminals` shows the terminals this chat can see.
 
@@ -50,6 +53,9 @@ The chat shows “Command finished: redoing the reply.” when a command you wer
 
 ## Writing a file on a remote shell
 write_file and edit_file reach only this machine. On a remote shell, write a multi-line file in one run_command with a quoted heredoc: `cat > file <<'EOF'`, the lines, then `EOF`. Do not chain printf or echo with nested quotes; one missing quote stops the whole line.
+
+## Agent commands and shell history
+On a local shell, commands run through run_command are kept out of shell history, in memory and in the history file; commands the user types are kept, including the same text typed right after an agent command. Limits: `su` / `sudo -i` shells are not covered; a shell on another machine (ssh or a container) is not covered, so agent commands there can appear in that shell's history; `send_keys` lines and keys the agent types into a running program are not submitted commands; an agent command that writes history itself (`history -a` / `history -w`) is not covered; and in bash a shell ended by SIGTERM/SIGHUP can leave the last agent line in the history file. If the user sees an agent command in a covered local history, or a command they typed missing, that is worth reporting as a bug with the shell name and the exact line.
 
 ## What to ask the user
 - The exact label or message they see, and which “AI settings” tab they are on.

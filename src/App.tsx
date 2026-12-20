@@ -40,7 +40,7 @@ import { borderActive, borderLevel } from './lib/agentControl';
 import type { BorderLevel } from './lib/agentControl';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, transcriptReducer } from './lib/transcript';
 import type { TranscriptItem } from './lib/transcript';
-import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, reduceBackgroundEvent, restoredChats } from './lib/chats';
+import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, placeChat, reduceBackgroundEvent, releaseChat, restoredChats } from './lib/chats';
 import type { ChatRecord } from './lib/chats';
 import { chatBodyShown, loadPanelLayout, panelReducer, panelView, savePanelLayout } from './lib/panelLayout';
 import type { Container, PanelAction } from './lib/panelLayout';
@@ -60,7 +60,8 @@ import { NEW_DRAFT_KEY, forgetAllSuggestions, forgetConversation, forgetEverythi
 import { SEND_WHILE_SWITCHING_NOTICE, switchRefusal } from './lib/switchGuard';
 import { drainBatch, enqueue, markSteered, QUEUE_SLOT_POLL_MS, QUEUE_SLOT_WAIT_MS, removeInjected, removeQueued, shouldDrain, takeWithdrawn, unsteer } from './lib/messageQueue';
 import type { QueuedMessage } from './lib/messageQueue';
-import type { AttachmentInput, HistoryGroupBy, InputState, LlmStatus, LoadedConversation, QueueMode, QuestionAnswerInput, SessionEvent, SettingsStateView, Status, ThinkingMode, UiState, UiStatePatch, WireEvent } from './lib/types';
+import { MODEL_REFRESH_CHECK_MS, MODEL_REFRESH_TOAST_MS } from './lib/modelRefresh';
+import type { AttachmentInput, HistoryGroupBy, InputState, LlmStatus, LoadedConversation, QueueMode, QuestionAnswerInput, RemovedModel, SessionEvent, SettingsStateView, Status, ThinkingMode, UiState, UiStatePatch, WireEvent } from './lib/types';
 import { recoveryKind } from './lib/settingsRecovery';
 import { TerminalView } from './components/TerminalView';
 import { TabStrip } from './components/TabStrip';
@@ -77,6 +78,7 @@ import { AgentPanel, Workspace } from './components/AgentPanel';
 import { AgentActivityToast } from './components/AgentActivityToast';
 import { ApprovalToast } from './components/ApprovalToast';
 import { BackgroundAttentionToast } from './components/BackgroundAttentionToast';
+import { ModelRefreshToast } from './components/ModelRefreshToast';
 import { HistoryView } from './components/HistoryView';
 import { HelpDialog } from './components/HelpDialog';
 import type { HelpLoad } from './components/HelpDialog';
@@ -170,6 +172,12 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // Bare `/model` opens Settings with the default-model select focused. Any other open leaves focus alone.
   const [settingsFocusModel, setSettingsFocusModel] = useState(false);
+  // The daily model refresh (see refresh_models_if_due): the toast for removed models, the token an open Settings
+  // dialog refetches on, and the tab request a clicked toast makes.
+  const [modelRefreshToastState, setModelRefreshToastState] = useState<{ id: number; removed: RemovedModel[] } | null>(null);
+  const modelRefreshToastSeq = useRef(0);
+  const [settingsReloadToken, setSettingsReloadToken] = useState(0);
+  const [settingsTabRequest, setSettingsTabRequest] = useState<{ tab: string; token: number }>({ tab: 'models', token: 0 });
   // The `/help` dialog. It loads fresh on each open and never writes to the transcript.
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpState, setHelpState] = useState<HelpLoad>({ kind: 'loading' });
@@ -187,10 +195,12 @@ export default function App() {
     chatIdRef.current = chatId;
   });
   // The chats of this page. `chatRecords` holds each chat's state while it is not shown (chats.ts); the shown chat's entry is
-  // stale, its state is the live one. `chatOrder` is every chat made here, in creation order (the names); `liveIds` the open ones.
+  // stale, its state is the live one. `chatSlots` gives each open chat its display number: slot index + 1 is "Chat N"
+  // (main in slot 0); a closed chat's slot is `null`, freed for the next new chat to reuse (see placeChat/releaseChat).
+  // `liveIds` is the open chats in slot order, derived from the slots.
   const chatRecords = useRef(new Map<string, ChatRecord>([[CHAT_ID, emptyRecord()]]));
-  const [chatOrder, setChatOrder] = useState<string[]>([CHAT_ID]);
-  const [liveIds, setLiveIds] = useState<string[]>([CHAT_ID]);
+  const [chatSlots, setChatSlots] = useState<(string | null)[]>([CHAT_ID]);
+  const liveIds = chatSlots.filter((id): id is string => id !== null);
   // Moves when a background record changes, so the strip's badges render.
   const [, bumpChats] = useReducer((n: number) => n + 1, 0);
   // True from a swap until React has applied it: the busy-edge effects skip the swap instead of reading it as a turn change.
@@ -444,6 +454,75 @@ export default function App() {
       () => undefined,
     );
   }, []);
+
+  // The daily model-list refresh check. Guarded while in flight (startup, the hourly timer, window focus and
+  // visibility can stack up); errors, busy and not_due are ignored. A refreshed outcome with removed models shows
+  // the toast; any change bumps the token an open Settings dialog refetches on. Never focuses the window.
+  const modelRefreshInFlight = useRef(false);
+  const checkModelRefresh = useCallback(() => {
+    if (modelRefreshInFlight.current) {
+      return;
+    }
+    modelRefreshInFlight.current = true;
+    api.refreshModelsIfDue().then(
+      (outcome) => {
+        modelRefreshInFlight.current = false;
+        if (outcome.status !== 'refreshed') {
+          return;
+        }
+        if (outcome.removed.length > 0) {
+          modelRefreshToastSeq.current += 1;
+          setModelRefreshToastState({ id: modelRefreshToastSeq.current, removed: outcome.removed });
+        }
+        if (outcome.added > 0 || outcome.updated > 0 || outcome.removed.length > 0) {
+          setSettingsReloadToken((t) => t + 1);
+        }
+        refreshSettingsState();
+      },
+      () => {
+        modelRefreshInFlight.current = false;
+      },
+    );
+  }, [refreshSettingsState]);
+
+  useEffect(() => {
+    checkModelRefresh();
+    const timer = window.setInterval(checkModelRefresh, MODEL_REFRESH_CHECK_MS);
+    const onFocus = () => checkModelRefresh();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkModelRefresh();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [checkModelRefresh]);
+
+  // The "Models refreshed" toast dismisses itself after a while, without taking focus.
+  useEffect(() => {
+    if (modelRefreshToastState === null) {
+      return;
+    }
+    const id = modelRefreshToastState.id;
+    const timer = window.setTimeout(() => {
+      setModelRefreshToastState((cur) => (cur !== null && cur.id === id ? null : cur));
+    }, MODEL_REFRESH_TOAST_MS);
+    return () => window.clearTimeout(timer);
+  }, [modelRefreshToastState]);
+
+  /** Clicking the "Models refreshed" toast opens Settings on the Models tab, even when it is already open. */
+  const openSettingsModels = () => {
+    setModelRefreshToastState(null);
+    setSettingsFocusModel(false);
+    setSettingsOpen(true);
+    setSettingsTabRequest((r) => ({ tab: 'models', token: r.token + 1 }));
+    refreshSettingsState();
+  };
 
   /** Opens the AI settings, and reads the settings state again on the way in, so the chip and the banner match the file. */
   const openSettings = () => {
@@ -853,9 +932,8 @@ export default function App() {
               chatRecords.current.set(id, record);
             }
           }
-          // A chat made while this read was in flight is kept after the restored ones.
-          setChatOrder((order) => [...restored.order, ...order.filter((id) => !restored.order.includes(id))]);
-          setLiveIds((ids) => [...restored.order, ...ids.filter((id) => !restored.order.includes(id))]);
+          // A chat made while this read was in flight is kept after the restored ones. Its freed slots collapse, as before.
+          setChatSlots((slots) => [...restored.order, ...slots.filter((id): id is string => id !== null && !restored.order.includes(id))]);
           bumpChats();
           // main attaches with the first terminal; every other chat attaches now, before the tabs connect.
           await Promise.all(
@@ -1511,8 +1589,7 @@ export default function App() {
       return;
     }
     chatRecords.current.set(id, emptyRecord());
-    setChatOrder((order) => [...order, id]);
-    setLiveIds((ids) => [...ids, id]);
+    setChatSlots((slots) => placeChat(slots, id));
     bumpChats();
     switchLatest.current(id);
   };
@@ -1525,7 +1602,7 @@ export default function App() {
     const shown = id === chatIdRef.current;
     const busy = shown ? isBusy(transcriptRef.current) || sideBusyRef.current : chatBadges(chatRecords.current.get(id) ?? emptyRecord()).busy;
     const refusal =
-      chatCloseRefusal(chatLabel(chatOrder, id), { count: liveIds.length, busy }) ??
+      chatCloseRefusal(chatLabel(chatSlots, id), { count: liveIds.length, busy }) ??
       (shown ? chatSwitchRefusal({ sideBusy: false, switching: switching.current, pending: pendingOps.current > 0 }) : null);
     if (refusal !== null) {
       dispatchTranscript({ type: 'notice', text: refusal, muted: true });
@@ -1547,7 +1624,7 @@ export default function App() {
       swapTo(next, false);
     }
     chatRecords.current.delete(id);
-    setLiveIds((ids) => ids.filter((x) => x !== id));
+    setChatSlots((slots) => releaseChat(slots, id));
     bumpChats();
     // The backend unassigned the chat's terminals: the owners are read again.
     tabs.refresh().catch(reportError);
@@ -2335,12 +2412,12 @@ export default function App() {
   const shownBadges = chatBadges({ transcript });
   const stripChats = liveIds.map((id) => ({
     id,
-    label: chatLabel(chatOrder, id),
+    label: chatLabel(chatSlots, id),
     badges: id === chatId ? shownBadges : chatBadges(chatRecords.current.get(id) ?? emptyRecord()),
   }));
   // A background chat waiting for the user, for the toast. Read on render like the strip's badges; skipped while a
   // switch is in flight, when the records are mid-swap.
-  const attention = switching.current ? null : backgroundAttention(chatOrder, chatRecords.current, chatId);
+  const attention = switching.current ? null : backgroundAttention(chatSlots, chatRecords.current, chatId);
 
   return (
     <ActiveTabContext.Provider value={tab}>
@@ -2366,7 +2443,7 @@ export default function App() {
         dock={panel.dock}
         terminal={
           <div className="terminal-area">
-            <TabStrip newTabsVisible={newTabsVisible} chatId={chatId} chatOrder={chatOrder} />
+            <TabStrip newTabsVisible={newTabsVisible} chatId={chatId} chatSlots={chatSlots} />
             <div className="term-stack">
               {tabs.list().map((t) => (
                 <TerminalView
@@ -2539,9 +2616,14 @@ export default function App() {
           }}
         />
       )}
+      {modelRefreshToastState !== null && (
+        <ModelRefreshToast removed={modelRefreshToastState.removed} dock={panel.dock} onOpen={openSettingsModels} />
+      )}
       {settingsOpen && (
         <SettingsDialog
           focusModel={settingsFocusModel}
+          reloadToken={settingsReloadToken}
+          tabRequest={settingsTabRequest}
           onClose={closeSettings}
           onChanged={() => refreshStatus(chatIdRef.current)}
           onViewLoaded={refreshSettingsState}

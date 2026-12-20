@@ -56,8 +56,8 @@ use crate::core::settings::models::fetch_models as fetch_model_list;
 use crate::core::settings::presets::{self, ProviderPreset};
 use crate::core::settings::secrets::{Secrets, secrets_file_path};
 use crate::core::settings::service::{
-    FetchOutcome, RecoverAction, SaveProviderInput, SettingsService, SettingsStateView, SettingsView, TestResult,
-    test_model,
+    FetchOutcome, ModelRefreshOutcome, RecoverAction, SaveProviderInput, SettingsService, SettingsStateView,
+    SettingsView, TestResult, test_model,
 };
 use crate::core::settings::{
     AgentRequests, AgentSettings, ApprovalSettings, IntegrationSettings, LimitsSettings, ModelRef, Nested, OnDenied,
@@ -2212,6 +2212,21 @@ async fn fetch_models(provider_id: String, settings: State<'_, SettingsState>) -
     .await
 }
 
+/// Refreshes every fetchable provider's model list when the daily check is due. The service builds the plans and
+/// folds the answers in; this only supplies the network call.
+#[tauri::command]
+async fn refresh_models_if_due(settings: State<'_, SettingsState>) -> Result<ModelRefreshOutcome, String> {
+    let service = settings.get()?;
+    let client = agent_loop::shared_client()?;
+    service
+        .refresh_models_if_due(now_secs(), move |_id, plan| async move {
+            fetch_model_list(client, &plan.url, &plan.api_key, &plan.headers, USER_AGENT)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+}
+
 /// Sends one short test message to a model and reports whether it answered. It is one request, with the reply capped at
 /// 16 output tokens, so it costs a few tokens. The model does not have to be the default.
 #[tauri::command]
@@ -2450,6 +2465,7 @@ pub fn run() {
             approval_builtin_deny,
             provider_presets,
             fetch_models,
+            refresh_models_if_due,
             test_connection,
             get_mcp,
             get_mcp_status,

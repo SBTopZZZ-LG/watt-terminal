@@ -6,6 +6,7 @@
 // Secrets: the typed API key and the typed header values live only in the draft while the form is open. They are never
 // filled in from the store, and buildSaveInput is the only place they leave the draft.
 
+import { formatRemovedModels } from './modelRefresh';
 import type {
   FetchSummary,
   HeaderEntry,
@@ -88,11 +89,15 @@ export interface HeaderDraft {
 
 /** One model row. `context_limit` is the typed override, as text: blank means none. */
 export interface ModelDraft {
+  /** Stable React/internal key. Not sent; survives an id rename so the row (and a default pointing at it) follows. */
+  key: string;
   id: string;
   source: ModelSource;
   context_limit: string;
   /** What the provider reported when the list was fetched. Shown, never edited. */
   provider_context: number | null;
+  /** Whether the provider reported image input. Null when unknown; carried through the save unchanged. */
+  vision?: boolean | null;
   variants: VariantDraft[];
   /** The typed sampling parameters, as text. Blank means not set. */
   sampling: SamplingDraft;
@@ -142,7 +147,7 @@ export interface DraftProblems {
   max_tokens?: string;
   /** Keyed by header row key. */
   headers: Record<string, string>;
-  /** Keyed by model id. */
+  /** Keyed by model row key. */
   models: Record<string, string>;
   /** Keyed by variant row key. */
   variants: Record<string, string>;
@@ -159,6 +164,18 @@ let headerKeySeq = 0;
 const nextHeaderKey = () => `h${++headerKeySeq}`;
 let variantKeySeq = 0;
 const nextVariantKey = () => `v${++variantKeySeq}`;
+let modelKeySeq = 0;
+const nextModelKey = () => `model-new-${++modelKeySeq}`;
+
+/** A new custom model row, with a key no saved row has (`model-N`). Not sent. */
+export function newModelDraft(id: string): ModelDraft {
+  return { key: nextModelKey(), id, source: 'custom', context_limit: '', provider_context: null, vision: null, variants: [], sampling: emptySampling() };
+}
+
+/** The visible source tag of a model row. */
+export function modelSourceLabel(source: ModelSource): 'Fetched' | 'Custom' {
+  return source === 'fetched' ? 'Fetched' : 'Custom';
+}
 
 /** An empty header row, with a key no other row has. */
 export function newHeaderDraft(): HeaderDraft {
@@ -347,6 +364,20 @@ function presetHeaderDraft(h: HeaderEntry): HeaderDraft {
   return { ...newHeaderDraft(), name: h.name, value: h.value, secret: h.secret || isCredentialName(h.name) };
 }
 
+/** A saved model as an editable row, with the given stable key. */
+function modelDraftFrom(m: Model, key: string): ModelDraft {
+  return {
+    key,
+    id: m.id,
+    source: m.source,
+    context_limit: m.context_limit === null ? '' : String(m.context_limit),
+    provider_context: m.provider_context,
+    vision: m.vision ?? null,
+    variants: (m.variants ?? []).map(variantDraft),
+    sampling: samplingDraft(m.sampling),
+  };
+}
+
 /** A saved provider as an editable draft. `present` says which of its secrets are stored; the draft never holds them. */
 export function draftFromProvider(provider: Provider, present?: SecretsPresent): ProviderDraft {
   return {
@@ -359,14 +390,8 @@ export function draftFromProvider(provider: Provider, present?: SecretsPresent):
     stream: provider.stream,
     max_tokens: provider.max_tokens === null ? '' : String(provider.max_tokens),
     headers: provider.headers.map(headerDraft),
-    models: provider.models.map((m) => ({
-      id: m.id,
-      source: m.source,
-      context_limit: m.context_limit === null ? '' : String(m.context_limit),
-      provider_context: m.provider_context,
-      variants: (m.variants ?? []).map(variantDraft),
-      sampling: samplingDraft(m.sampling),
-    })),
+    // Deterministic keys by index, so a draft rebuilt from the same provider lines its rows up with the baseline.
+    models: provider.models.map((m, i) => modelDraftFrom(m, `model-${i}`)),
     apiKey: '',
     clearKey: false,
     keyEditing: false,
@@ -388,7 +413,7 @@ export function draftFromPreset(preset: ProviderPreset, existingIds: readonly st
     stream: p.stream,
     max_tokens: p.max_tokens === null ? '' : String(p.max_tokens),
     headers: p.headers.map(presetHeaderDraft),
-    models: [],
+    models: p.models.map((m, i) => modelDraftFrom(m, `model-${i}`)),
     apiKey: '',
     clearKey: false,
     keyEditing: false,
@@ -429,6 +454,64 @@ export function withName(draft: ProviderDraft, name: string, takenIds: readonly 
 /** The id as typed, for a new provider. */
 export function withId(draft: ProviderDraft, id: string): ProviderDraft {
   return { ...draft, id, idEdited: true };
+}
+
+/**
+ * One model row after its id is typed. Editing a fetched model's id (trimmed, changed) flips it to custom: the
+ * refresh will no longer claim it. Once custom it stays custom, even if the id is typed back.
+ */
+export function withModelId(draft: ProviderDraft, key: string, id: string): ProviderDraft {
+  return {
+    ...draft,
+    models: draft.models.map((m) => {
+      if (m.key !== key) {
+        return m;
+      }
+      const flip = m.source === 'fetched' && id.trim() !== m.id.trim();
+      return { ...m, id, source: flip ? 'custom' : m.source };
+    }),
+  };
+}
+
+/**
+ * The default reference to carry into a save: when the settings default belongs to this provider and its model row
+ * (matched by key between the baseline and the draft) was renamed, the default follows the new id. Undefined when
+ * there is nothing to carry.
+ */
+export function carriedDefault(
+  saved: ProviderDraft,
+  draft: ProviderDraft,
+  providerId: string,
+  currentDefault: ModelRef | null,
+): ModelRef | undefined {
+  if (currentDefault === null || currentDefault.provider_id !== providerId) {
+    return undefined;
+  }
+  const baseline = saved.models.find((m) => m.id.trim() === currentDefault.model_id.trim());
+  if (baseline === undefined) {
+    return undefined;
+  }
+  const row = draft.models.find((m) => m.key === baseline.key);
+  if (row === undefined) {
+    return undefined;
+  }
+  const newId = row.id.trim();
+  if (newId === '' || newId === currentDefault.model_id.trim()) {
+    return undefined;
+  }
+  return { ...currentDefault, model_id: newId };
+}
+
+/** The row key of the settings default model in a baseline draft, or null when this provider does not hold it. */
+export function defaultModelKey(
+  saved: ProviderDraft | null,
+  providerId: string | null,
+  currentDefault: ModelRef | null,
+): string | null {
+  if (saved === null || providerId === null || currentDefault === null || currentDefault.provider_id !== providerId) {
+    return null;
+  }
+  return saved.models.find((m) => m.id.trim() === currentDefault.model_id.trim())?.key ?? null;
 }
 
 /** What the save sends for the API key: a typed key wins; a requested removal sends ""; otherwise null (keep). */
@@ -511,6 +594,8 @@ export function buildSaveInput(draft: ProviderDraft): SaveProviderInput {
       id: m.id.trim(),
       context_limit: parsePositiveInt(m.context_limit),
       provider_context: m.provider_context,
+      // Left out when null, so a model without a reported vision is written as before.
+      ...(m.vision !== null && m.vision !== undefined ? { vision: m.vision } : {}),
       source: m.source,
       // Left out when empty, so a file from before variants round-trips byte-identical.
       ...(variants.length > 0 ? { variants } : {}),
@@ -722,11 +807,11 @@ export function validateDraft(draft: ProviderDraft, takenIds: readonly string[])
     }
     seenModels.add(id);
     if (message !== undefined) {
-      problems.models[m.id] = message;
+      problems.models[m.key] = message;
     }
     if (m.variants.length > MAX_VARIANTS_PER_MODEL) {
       const cap = `Model "${id}" has ${m.variants.length} variants, at most ${MAX_VARIANTS_PER_MODEL} are allowed.`;
-      problems.models[m.id] = problems.models[m.id] === undefined ? cap : `${problems.models[m.id]} ${cap}`;
+      problems.models[m.key] = problems.models[m.key] === undefined ? cap : `${problems.models[m.key]} ${cap}`;
     }
     const seenManual = new Set<string>();
     for (const v of m.variants) {
@@ -808,9 +893,11 @@ export function hasProblems(p: DraftProblems): boolean {
   );
 }
 
-/** The result of a model-list fetch, as one line. */
+/** The result of a model-list fetch, as one line, naming the removed models when the summary carries them. */
 export function fetchSummaryText(s: FetchSummary): string {
-  return `+${s.added} new, ${s.updated} updated, ${s.removed} removed. ${s.total} models in the list.`;
+  const base = `+${s.added} new, ${s.updated} updated, ${s.removed} removed. ${s.total} models in the list.`;
+  const removed = formatRemovedModels(s.removed_models ?? []);
+  return removed === '' ? base : `${base} Removed: ${removed}.`;
 }
 
 /** A stable string for a model reference, for select values. Provider ids cannot contain a quote or a comma, but JSON keeps it unambiguous anyway. The variant is never part of it: the model select names the base model. */

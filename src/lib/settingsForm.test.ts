@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildSaveInput,
+  carriedDefault,
   chatHost,
+  defaultModelKey,
   draftFromPreset,
   draftFromProvider,
   draftNew,
@@ -17,9 +19,11 @@ import {
   isLocalHttp,
   modelOptions,
   modelRefKey,
+  modelSourceLabel,
   limitCommit,
   modelsUrlFor,
   newHeaderDraft,
+  newModelDraft,
   newVariantDraft,
   parsePositiveInt,
   parseVariantBody,
@@ -30,6 +34,7 @@ import {
   validateDraft,
   variantOptions,
   withId,
+  withModelId,
   withName,
 } from './settingsForm';
 import type { ProviderDraft, SamplingDraft, VariantDraft } from './settingsForm';
@@ -190,9 +195,7 @@ describe('preset and new drafts', () => {
     expect(isDirty({ ...start, chat_url: 'https://openrouter.ai/api/v2/chat/completions' }, start)).toBe(true);
     expect(isDirty({ ...start, apiKey: 'sk-live' }, start)).toBe(true);
     expect(isDirty({ ...start, headers: [...start.headers, newHeaderDraft()] }, start)).toBe(true);
-    expect(isDirty({ ...start, models: [{ id: 'gpt', source: 'custom', context_limit: '', provider_context: null, variants: [], sampling: emptySampling() }] }, start)).toBe(
-      true,
-    );
+    expect(isDirty({ ...start, models: [newModelDraft('gpt')] }, start)).toBe(true);
   });
 
   it('typing a name and typing it back is clean again', () => {
@@ -231,6 +234,25 @@ describe('draftFromProvider and the save round trip', () => {
       { id: 'big/one', context_limit: 4000, provider_context: 128000, source: 'fetched' },
       { id: 'mini', context_limit: null, provider_context: null, source: 'custom' },
     ]);
+  });
+
+  it('vision round-trips through the draft: true and false kept, absent and null omitted', () => {
+    const d = saved({
+      models: [
+        { id: 'see', context_limit: null, provider_context: null, vision: true, source: 'fetched' },
+        { id: 'blind', context_limit: null, provider_context: null, vision: false, source: 'fetched' },
+        { id: 'unknown', context_limit: null, provider_context: null, source: 'custom' },
+        { id: 'null-vision', context_limit: null, provider_context: null, vision: null, source: 'custom' },
+      ],
+    });
+    expect(d.models.map((m) => m.vision)).toEqual([true, false, null, null]);
+    const input = buildSaveInput(d);
+    expect(input.provider.models[0]).toEqual({ id: 'see', context_limit: null, provider_context: null, vision: true, source: 'fetched' });
+    expect(input.provider.models[1]).toEqual({ id: 'blind', context_limit: null, provider_context: null, vision: false, source: 'fetched' });
+    expect(input.provider.models[2]).not.toHaveProperty('vision');
+    expect(JSON.stringify(input.provider.models[2])).not.toContain('"vision"');
+    expect(input.provider.models[3]).not.toHaveProperty('vision');
+    expect(newModelDraft('fresh').vision).toBeNull();
   });
 });
 
@@ -427,11 +449,13 @@ describe('validateDraft', () => {
 
   it('model ids are listed once, and a context limit must be blank or a positive whole number', () => {
     const d = saved();
-    d.models.push({ id: 'mini', source: 'custom', context_limit: '', provider_context: null, variants: [], sampling: emptySampling() });
+    const dup = newModelDraft('mini');
+    d.models.push(dup);
     d.models[0].context_limit = '0';
     const p = validateDraft(d, []);
-    expect(p.models.mini).toBe('Model "mini" is listed more than once.');
-    expect(p.models['big/one']).toMatch(/whole number of at least 1/);
+    // Problems are keyed by the model row key, not by id.
+    expect(p.models[dup.key]).toBe('Model "mini" is listed more than once.');
+    expect(p.models[d.models[0].key]).toMatch(/whole number of at least 1/);
   });
 
   it('hasProblems reports any entry', () => {
@@ -474,9 +498,83 @@ describe('URL helpers', () => {
 
 describe('fetchSummaryText', () => {
   it('says what the fetch changed, in one line', () => {
-    expect(fetchSummaryText({ added: 3, updated: 1, removed: 2, total: 12 })).toBe(
+    expect(fetchSummaryText({ added: 3, updated: 1, removed: 2, removed_models: [], total: 12 })).toBe(
       '+3 new, 1 updated, 2 removed. 12 models in the list.',
     );
+  });
+
+  it('names the removed models when the summary carries them, truncated past three', () => {
+    expect(
+      fetchSummaryText({
+        added: 0,
+        updated: 4,
+        removed: 5,
+        removed_models: ['a', 'b', 'c', 'd', 'e'].map((model_id) => ({ provider_id: 'acme', model_id })),
+        total: 9,
+      }),
+    ).toBe('+0 new, 4 updated, 5 removed. 9 models in the list. Removed: acme/a, acme/b, acme/c and 2 more.');
+  });
+});
+
+describe('model row keys, rename and the carried default', () => {
+  it('saved rows get deterministic keys by index, and a rebuilt draft lines up with the baseline', () => {
+    const d = saved();
+    expect(d.models.map((m) => m.key)).toEqual(['model-0', 'model-1']);
+    expect(saved().models.map((m) => m.key)).toEqual(d.models.map((m) => m.key));
+  });
+
+  it('a new custom row gets a fresh key that no saved row has, and keys never reach the save input', () => {
+    const added = newModelDraft('gpt');
+    expect(added.key).not.toBe('model-0');
+    expect(added.key).not.toBe('model-1');
+    expect(newModelDraft('other').key).not.toBe(added.key);
+    const input = buildSaveInput({ ...saved(), models: [added] });
+    expect(input.provider.models[0]).not.toHaveProperty('key');
+    expect(JSON.stringify(input)).not.toContain(added.key);
+  });
+
+  it('editing a fetched model id flips it to custom; once custom it stays custom', () => {
+    const key = saved().models[0].key;
+    const renamed = withModelId(saved(), key, 'big/two');
+    expect(renamed.models[0]).toMatchObject({ id: 'big/two', source: 'custom' });
+    // Typing the original id back does not flip it back to fetched.
+    expect(withModelId(renamed, key, 'big/one').models[0].source).toBe('custom');
+    // A custom model's id edit changes only the id.
+    const customKey = saved().models[1].key;
+    expect(withModelId(saved(), customKey, 'mini-2').models[1]).toMatchObject({ id: 'mini-2', source: 'custom' });
+    // Trimming only is not a rename.
+    expect(withModelId(saved(), key, '  big/one  ').models[0].source).toBe('fetched');
+  });
+
+  it('carriedDefault follows a renamed default model, and only then', () => {
+    const baseline = saved();
+    const current = { provider_id: 'acme', model_id: 'big/one', variant: 'fast' };
+    const renamed = withModelId(baseline, baseline.models[0].key, 'big/two');
+    expect(carriedDefault(baseline, renamed, 'acme', current)).toEqual({ provider_id: 'acme', model_id: 'big/two', variant: 'fast' });
+    expect(carriedDefault(baseline, baseline, 'acme', current)).toBeUndefined();
+    expect(carriedDefault(baseline, renamed, 'acme', { provider_id: 'other', model_id: 'big/one' })).toBeUndefined();
+    expect(carriedDefault(baseline, renamed, 'acme', null)).toBeUndefined();
+    // Renaming a non-default model carries nothing.
+    const other = withModelId(baseline, baseline.models[1].key, 'mini-2');
+    expect(carriedDefault(baseline, other, 'acme', current)).toBeUndefined();
+    // A removed default row carries nothing.
+    const removed = { ...baseline, models: baseline.models.slice(1) };
+    expect(carriedDefault(baseline, removed, 'acme', current)).toBeUndefined();
+  });
+
+  it('defaultModelKey finds the baseline row of the settings default, by key', () => {
+    const baseline = saved();
+    expect(defaultModelKey(baseline, 'acme', { provider_id: 'acme', model_id: 'mini' })).toBe(baseline.models[1].key);
+    expect(defaultModelKey(baseline, 'acme', { provider_id: 'other', model_id: 'mini' })).toBeNull();
+    expect(defaultModelKey(baseline, 'other', { provider_id: 'acme', model_id: 'mini' })).toBeNull();
+    expect(defaultModelKey(baseline, 'acme', null)).toBeNull();
+    expect(defaultModelKey(null, 'acme', { provider_id: 'acme', model_id: 'mini' })).toBeNull();
+    expect(defaultModelKey(baseline, 'acme', { provider_id: 'acme', model_id: 'gone' })).toBeNull();
+  });
+
+  it('the source labels are Fetched and Custom', () => {
+    expect(modelSourceLabel('fetched')).toBe('Fetched');
+    expect(modelSourceLabel('custom')).toBe('Custom');
   });
 });
 
@@ -880,8 +978,9 @@ describe('validateDraft: variants', () => {
 
   it('more than 16 variants on one model is the model row problem', () => {
     const rows = Array.from({ length: 17 }, (_, i) => variant({ key: `v${i}`, id: `e${i}` }));
-    const p = validateDraft(withVariants(rows), []);
-    expect(p.models[SAVED.models[0].id]).toBe(
+    const draft = withVariants(rows);
+    const p = validateDraft(draft, []);
+    expect(p.models[draft.models[0].key]).toBe(
       `Model "${SAVED.models[0].id}" has 17 variants, at most 16 are allowed.`,
     );
     expect(hasProblems(p)).toBe(true);
@@ -1030,8 +1129,9 @@ describe('sampling parameters', () => {
       [{ seed: '9007199254740993' }, 'Seed must be a whole number from -9007199254740991 to 9007199254740991.'],
     ];
     for (const [sampling, message] of cases) {
-      const problems = validateDraft(draftWithSampling(sampling), []);
-      expect(problems.models['big/one'], JSON.stringify(sampling)).toBe(message);
+      const draft = draftWithSampling(sampling);
+      const problems = validateDraft(draft, []);
+      expect(problems.models[draft.models[0].key], JSON.stringify(sampling)).toBe(message);
       expect(hasProblems(problems), JSON.stringify(sampling)).toBe(true);
     }
   });

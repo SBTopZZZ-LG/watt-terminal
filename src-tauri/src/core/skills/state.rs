@@ -124,6 +124,10 @@ fn settings_lines(out: &mut String, view: &SettingsView, mcp: &McpStatus, redact
         },
     );
     out.push_str(&format!("Default model: {default}\n"));
+    let last_refresh = settings
+        .last_models_refresh_at
+        .map_or_else(|| "never".to_string(), |at| at.to_string());
+    out.push_str(&format!("Models last refreshed: {last_refresh}\n"));
 
     out.push_str("\nMCP servers:\n");
     if settings.mcp.servers.is_empty() {
@@ -423,6 +427,7 @@ mod tests {
             },
             mcp: McpSettings { servers: vec![http, stdio, inline] },
             skills: SkillsSettings { folders: Some(vec!["~/my-skills".to_string()]), ..SkillsSettings::default() },
+            last_models_refresh_at: Some(1_700_000_000),
             ..Settings::default()
         };
         let view = SettingsView {
@@ -490,6 +495,7 @@ mod tests {
         assert!(text.contains("X-Plain (set)") && text.contains("X-Token (secret, set)"), "{text}");
         assert!(text.contains("stream on; max tokens 4096; headers: X-Plain (set), X-Token (secret, set); models: model-a"), "{text}");
         assert!(text.contains("Default model: prov-one / model-a"), "{text}");
+        assert!(text.contains("Models last refreshed: 1700000000"), "{text}");
         assert!(
             text.contains("- remote: enabled; http at mcp.example.test, header names Authorization; approval auto; 1 per-tool overrides; state failed: connect failed"),
             "{text}"
@@ -511,6 +517,14 @@ mod tests {
         let first = snapshot(&view, &mcp, &index());
         assert_eq!(first, snapshot(&view, &mcp, &index()));
         assert!(first.len() <= STATE_LIMIT, "{} bytes", first.len());
+    }
+
+    #[test]
+    fn a_never_refreshed_setup_says_never() {
+        let (mut view, mcp) = fixture();
+        view.settings.last_models_refresh_at = None;
+        let text = snapshot(&view, &mcp, &index());
+        assert!(text.contains("Models last refreshed: never"), "{text}");
     }
 
     #[test]

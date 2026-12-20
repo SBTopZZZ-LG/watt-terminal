@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use watt_terminal_lib::core::inject::{blob_lines, loader_line, new_token, END_MARKER};
 use watt_terminal_lib::core::scanner::{Event, Scanner};
+use watt_terminal_lib::core::shim;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 const PROMPT_WAIT: Duration = Duration::from_secs(10);
@@ -115,8 +116,14 @@ impl Shell {
         }
     }
 
-    /// The handshake the app runs: Ctrl-C, loader, Ready, blob, END_MARKER, Hello. Panics with the output on failure.
+    /// The handshake the app runs, with no agent-history dir (a remote shell). Panics with the output on failure.
     fn integrate(&mut self, sh: &str) {
+        self.integrate_with_agent_dir(sh, None);
+    }
+
+    /// The handshake with `agent_dir` carried in the blob (a local shell): the shell then suppresses the exact
+    /// marker-armed command from its history.
+    fn integrate_with_agent_dir(&mut self, sh: &str, agent_dir: Option<&Path>) {
         assert!(self.wait_output(PROMPT_WAIT, |b| !b.is_empty()), "no prompt from {sh}");
         self.send("\x03");
         let token = new_token().expect("token");
@@ -130,7 +137,7 @@ impl Shell {
             "no Ready for {sh}; output: {}",
             self.dump()
         );
-        for line in blob_lines(&self.nonce, sh).expect("blob") {
+        for line in blob_lines(&self.nonce, sh, agent_dir).expect("blob") {
             self.send(&format!("{line}\r"));
         }
         self.send(&format!("{END_MARKER}\r"));
@@ -339,7 +346,7 @@ fn zsh_second_integration_is_refused_without_a_second_hello() {
         "the second loader reaches Ready; output: {}",
         sh.dump()
     );
-    for line in blob_lines(&sh.nonce, "zsh").expect("blob") {
+    for line in blob_lines(&sh.nonce, "zsh", None).expect("blob") {
         sh.send(&format!("{line}\r"));
     }
     sh.send(&format!("{END_MARKER}\r"));
@@ -362,6 +369,65 @@ fn bash_integrates_and_reports_each_command() {
     let mut sh = Shell::spawn(local_command(&bin, &["--noprofile", "--norc", "-i"], &home.0));
     sh.integrate("bash");
     check_flow(&mut sh, Some(&home.0));
+}
+
+/// A marker dir under `home` for an injected-shell suppression test; removed with the home.
+fn marker_dir(home: &Path) -> PathBuf {
+    let dir = home.join("agentdir");
+    fs::create_dir_all(&dir).expect("agent dir");
+    dir
+}
+
+/// Injected zsh with a local agent dir: the marker-armed command stays out of history, a user command and the
+/// exact same text typed by the user are kept once, and the marker is consumed.
+#[test]
+fn zsh_injected_with_agent_dir_suppresses_the_armed_command() {
+    let home = TempHome::new("zsh-agent");
+    let dir = marker_dir(&home.0);
+    let mut sh = Shell::spawn(local_command("zsh", &["-f", "-i"], &home.0));
+    sh.integrate_with_agent_dir("zsh", Some(&dir));
+    let tag = format!("zsh-agent-{}", std::process::id());
+    let agent_cmd = format!("echo {tag}");
+    shim::write_marker(&dir, &sh.nonce, &agent_cmd).expect("arm marker");
+    sh.run(&agent_cmd);
+    let marker = shim::marker_path(&dir, &sh.nonce);
+    assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "", "marker not consumed");
+    let user_cmd = format!("echo user-zsh-{tag}");
+    sh.run(&user_cmd);
+    sh.run(&agent_cmd);
+    let mark = sh.raw().len();
+    sh.run("fc -l 1");
+    let hist = String::from_utf8_lossy(&strip_osc(&sh.raw()[mark..])).into_owned();
+    assert_eq!(hist.matches(&agent_cmd).count(), 1, "in-memory history (only the user same-text run):\n{hist}");
+    assert!(hist.contains(&user_cmd), "user command missing from history:\n{hist}");
+}
+
+/// Injected bash (>= 4.4 only; skipped elsewhere) with a local agent dir: the marker-armed command is deleted
+/// from history at the next prompt, a user command and the exact same text typed by the user are kept once.
+#[test]
+fn bash_injected_with_agent_dir_suppresses_the_armed_command() {
+    let Some(bin) = modern_bash() else {
+        eprintln!("SKIPPED bash_injected_with_agent_dir_suppresses_the_armed_command: no bash >= 4.4 found");
+        return;
+    };
+    let home = TempHome::new("bash-agent");
+    let dir = marker_dir(&home.0);
+    let mut sh = Shell::spawn(local_command(&bin, &["--noprofile", "--norc", "-i"], &home.0));
+    sh.integrate_with_agent_dir("bash", Some(&dir));
+    let tag = format!("bash-agent-{}", std::process::id());
+    let agent_cmd = format!("echo {tag}");
+    shim::write_marker(&dir, &sh.nonce, &agent_cmd).expect("arm marker");
+    sh.run(&agent_cmd);
+    let marker = shim::marker_path(&dir, &sh.nonce);
+    assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "", "marker not consumed");
+    let user_cmd = format!("echo user-bash-{tag}");
+    sh.run(&user_cmd);
+    sh.run(&agent_cmd);
+    let mark = sh.raw().len();
+    sh.run("history");
+    let hist = String::from_utf8_lossy(&strip_osc(&sh.raw()[mark..])).into_owned();
+    assert_eq!(hist.matches(&agent_cmd).count(), 1, "in-memory history (only the user same-text run):\n{hist}");
+    assert!(hist.contains(&user_cmd), "user command missing from history:\n{hist}");
 }
 
 /// The image for the docker tests: AT_TEST_IMAGE, or ubuntu:24.04. Must already be present locally.

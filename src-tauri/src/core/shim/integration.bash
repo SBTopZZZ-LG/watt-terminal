@@ -32,6 +32,18 @@ _at_hist() {
   REPLY=$n; _at_htext=$t
 }
 
+# Raw newest history entry: REPLY = its number ('' if none), _at_hrawtext = its exact text, leading spaces kept.
+# history prints the number, then exactly two spaces, then the command (e.g. "    1  echo plain", and a command
+# with a leading space shows a third space), so remove only that two-space delimiter after the number.
+_at_hist_raw() {
+  local h lead n t
+  h=$(HISTTIMEFORMAT= history 1)
+  lead=${h%%[![:space:]]*}; h=${h#"$lead"}
+  n=${h%%[[:space:]]*}; t=${h#"$n"}
+  if [[ $t == '  '* ]]; then t=${t:2}; fi
+  REPLY=$n; _at_hrawtext=$t
+}
+
 # Runs in the $(...) subshell of PS0: emit E. If the history number did not advance since the previous prompt, the
 # command was not recorded (ignoreboth / HISTIGNORE / history off / HISTSIZE=0), so the text is unknown and E is empty.
 _at_e() {
@@ -50,6 +62,62 @@ _at_cwd() {
   printf '\033]633;Cwd;n=%s;%s\033\\' "$_at_nonce" "$REPLY"
 }
 
+# Agent-history marker: Rust arms <agent_dir>/.watt-agent-<nonce> (content "<nonce>\n<command>") before writing a
+# Source::Agent line on a local level. Bash has no pre-add hook, so the newest entry is deleted at the next prompt
+# (or at exit, _at_exit) instead. The marker is always consumed, whatever matches. The newest entry is deleted
+# only when its raw text equals the marker command exactly, so a leading-space marker never deletes a plain
+# user entry (or vice versa).
+_at_consume_agent() {
+  [[ -n ${_at_agent_file-} && -r "$_at_agent_file" ]] || return 0
+  local content nonce cmd
+  content=$(<"$_at_agent_file")
+  : > "$_at_agent_file" 2>/dev/null
+  nonce=${content%%$'\n'*}
+  if [[ $content == *$'\n'* ]]; then cmd=${content#*$'\n'}; else cmd=''; fi
+  [[ $nonce == "$_at_nonce" && -n $cmd ]] || return 0
+  _at_hist_raw
+  if [[ -n $REPLY && $REPLY != "${_at_lastnum-}" && $_at_hrawtext == "$cmd" ]]; then
+    builtin history -d "$REPLY" 2>/dev/null
+  fi
+  return 0
+}
+
+# Capture the user's EXIT trap command ('' if none) from `trap -p EXIT` by eval-parsing its quoted form in a
+# subshell: the trap text itself is never executed by the parse.
+_at_parse_exit_trap() {
+  local t
+  t=$(trap -p EXIT 2>/dev/null)
+  _at_user_exit=
+  [[ -n $t ]] || return 0
+  t=${t#trap -- }
+  t=${t% EXIT}
+  _at_user_exit=$(eval "printf '%s' $t")
+}
+
+# Our EXIT wrapper: consume the marker before bash saves history on exit, run the user's own trap, then exit
+# with the status the shell was exiting with. The $? the user trap sees is that status.
+_at_exit() {
+  local st=$?
+  trap - EXIT
+  _at_consume_agent
+  if [[ -n ${_at_user_exit-} ]]; then
+    (exit "$st")
+    eval "$_at_user_exit"
+  fi
+  exit "$st"
+}
+
+# Re-wrap EXIT if a user/plugin changed or removed our trap since the last prompt, preserving the new trap.
+# Remote shell (no local marker path): never touch EXIT, so the user's trap stays exactly as it was.
+_at_rewrap_exit() {
+  [[ -n ${_at_agent_file-} ]] || return 0
+  local t
+  t=$(trap -p EXIT 2>/dev/null)
+  [[ $t == *"_at_exit"* ]] && return 0
+  _at_parse_exit_trap
+  trap '_at_exit' EXIT
+}
+
 # First statement of PROMPT_COMMAND: capture status before anything else runs.
 _at_head() {
   local st=$? ps=("${PIPESTATUS[@]}")
@@ -58,8 +126,10 @@ _at_head() {
     local IFS=,
     printf '\033]133;D;n=%s;exit=%d;ps=%s\033\\' "$_at_nonce" "$st" "${ps[*]}"
   fi
+  _at_consume_agent
   _at_hist
   _at_lastnum=$REPLY
+  _at_rewrap_exit
   _at_cwd
   return "$st"
 }
@@ -98,6 +168,14 @@ _at_install() {
   printf -v _at_pP '\033]133;P;n=%s;k=s\033\\' "$_at_nonce"
   printf -v _at_pC '\033]133;C;n=%s\033\\' "$_at_nonce"
   _at_ran=0
+  _at_agent_dir=${_watt_inject_agent_dir-}
+  if [[ -n $_at_agent_dir ]]; then _at_agent_file="$_at_agent_dir/.watt-agent-$_at_nonce"; else _at_agent_file=''; fi
+  # Only a local shell needs the EXIT wrapper (to consume the marker before bash saves history on exit); a remote
+  # shell keeps its user EXIT trap untouched: no capture, no eval, no re-wrap.
+  if [[ -n $_at_agent_file ]]; then
+    _at_parse_exit_trap
+    trap '_at_exit' EXIT
+  fi
   # $((...)) side effect is evaluated in the PARENT (parameter expansion, not $(...)); $(_at_e) is the subshell part.
   PS0='${_at_ran:$((_at_ran=1)):0}$(_at_e)$_at_pC'
   if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then

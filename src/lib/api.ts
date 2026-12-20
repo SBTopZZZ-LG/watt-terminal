@@ -23,6 +23,7 @@ import type {
   McpStatus,
   McpView,
   ModelRef,
+  ModelRefreshOutcome,
   ProviderPreset,
   QuestionAnswerInput,
   QueueMode,
@@ -314,6 +315,10 @@ export const api = {
   /** Fetches the provider's model list (one request to the provider) and merges it into the saved models. */
   fetchModels(providerId: string) {
     return invoke<FetchOutcome>('fetch_models', { providerId });
+  },
+  /** Refreshes every fetchable provider's model list when the daily check is due. No fetch when not due or busy. */
+  refreshModelsIfDue() {
+    return invoke<ModelRefreshOutcome>('refresh_models_if_due');
   },
   /** Sends one short test message (a few tokens) to a model. The model need not be the default. */
   testConnection(providerId: string, modelId: string) {

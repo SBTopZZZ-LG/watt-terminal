@@ -634,10 +634,15 @@ struct Level {
     cwd: Option<String>,
     /// Set while the level is not on top.
     parked: Option<Parked>,
+    /// This level's integration nonce (the local shell's, or the injected level's). Names its history marker file.
+    nonce: String,
+    /// True when this level runs on this machine with the session shim dir visible (the local shell, and nested
+    /// local shells under a local parent). False for ssh/container/su levels.
+    local: bool,
 }
 
 impl Level {
-    fn local() -> Self {
+    fn local(nonce: &str) -> Self {
         Level {
             key: LOCAL_KEY,
             kind: LevelKind::Local,
@@ -647,6 +652,8 @@ impl Level {
             user: None,
             cwd: None,
             parked: None,
+            nonce: nonce.to_string(),
+            local: true,
         }
     }
 }
@@ -656,6 +663,8 @@ struct PendingLevel {
     key: u64,
     label: String,
     since: Instant,
+    nonce: String,
+    local: bool,
 }
 
 /// An injection in flight: the loader was typed with `token`, and `sh` is set once its Ready carried that token.
@@ -777,7 +786,7 @@ impl Core {
             parser,
             size,
             scanner: Scanner::new(nonce),
-            stack: vec![Level::local()],
+            stack: vec![Level::local(nonce)],
             ids,
             pending_level: None,
             refused: 0,
@@ -955,6 +964,8 @@ impl Core {
             user,
             cwd: None,
             parked: None,
+            nonce: pending.nonce,
+            local: pending.local,
         });
         self.levels_changed();
     }
@@ -990,6 +1001,12 @@ impl Core {
     /// Registers a level the app expects to start. Its shell must send a Hello that carries `nonce`, and that Hello pushes
     /// the level. One at a time: a new call replaces the pending level, and the replaced nonce is retired. Returns the key.
     pub fn expect_level(&mut self, nonce: &str, label: &str) -> u64 {
+        self.expect_level_and_local(nonce, label).0
+    }
+
+    /// Like `expect_level`, but also returns the single `next_level_is_local()` snapshot stored on the pending
+    /// level, so the caller builds the blob for that same local/remote decision without a second lock read.
+    pub fn expect_level_and_local(&mut self, nonce: &str, label: &str) -> (u64, bool) {
         self.prune_pending();
         if let Some(old) = self.pending_level.take() {
             self.scanner.retire_nonce(old.key);
@@ -997,9 +1014,28 @@ impl Core {
         let key = self.ids.next_key();
         self.scanner.add_nonce(key, nonce);
         let label: String = label.chars().take(LABEL_CAP).collect();
-        self.pending_level = Some(PendingLevel { key, label, since: Instant::now() });
+        let local = self.next_level_is_local();
+        self.pending_level = Some(PendingLevel { key, label, since: Instant::now(), nonce: nonce.to_string(), local });
         self.levels_changed();
-        key
+        (key, local)
+    }
+
+    /// True when a level started now would run on this machine with the session shim dir visible: the level on top
+    /// is local and the foreground program is a nested shell (`ForegroundKind::Shell`). ssh, su, a container exec
+    /// and a multiplexer stay false, so their shells get no marker path.
+    pub fn next_level_is_local(&self) -> bool {
+        let parent_local = self.stack.last().is_some_and(|l| l.local);
+        parent_local && self.foreground().is_some_and(|fg| fg.kind == ForegroundKind::Shell)
+    }
+
+    /// The integration nonce of the level on top. Names that level's history marker file.
+    pub fn top_nonce(&self) -> &str {
+        self.stack.last().map_or("", |l| l.nonce.as_str())
+    }
+
+    /// True when the level on top runs on this machine with the session shim dir visible (see `next_level_is_local`).
+    pub fn top_local(&self) -> bool {
+        self.stack.last().is_some_and(|l| l.local)
     }
 
     /// A pending level that waited too long is dropped and its nonce retired.
@@ -2729,6 +2765,40 @@ mod tests {
         assert_eq!(c.integration_status(), IntegrationStatus::Live);
         assert_eq!(c.shell_pid(), None, "a nested Hello does not change the local shell's pid");
         assert_eq!(core().location(), None);
+    }
+
+    #[test]
+    fn top_nonce_and_local_track_the_level_on_top() {
+        let c = core();
+        assert_eq!(c.top_nonce(), LOCAL);
+        assert!(c.top_local(), "the local shell is local");
+        // ssh: not local, and the pushed level carries the child nonce and local=false.
+        assert!(!c_next_is_local(&running("ssh ubuntu@lidia")));
+        let mut ssh = nested();
+        assert_eq!(ssh.top_nonce(), CHILD);
+        assert!(!ssh.top_local(), "an ssh level is not local");
+        ssh.feed(&tagged("133;D", LOCAL, ";exit=0;ps=0"));
+        assert_eq!(ssh.top_nonce(), LOCAL);
+        assert!(ssh.top_local());
+        // A nested local shell under a local parent is local.
+        let mut local_nested = running("zsh -f -i");
+        assert!(local_nested.next_level_is_local(), "parent local + foreground Shell");
+        local_nested.expect_level(CHILD, "zsh -f -i");
+        local_nested.feed(&tagged("633;Hello", CHILD, ";v=1;sh=zsh;pid=9"));
+        assert_eq!(local_nested.top_nonce(), CHILD);
+        assert!(local_nested.top_local(), "a nested local shell is local");
+        // Under a remote parent, even a nested shell is not local.
+        let mut under_ssh = nested_at_prompt();
+        remote_running(&mut under_ssh, "zsh -f -i");
+        assert!(!under_ssh.next_level_is_local(), "the parent (ssh) is not local");
+        // su and container exec are not Shell kind.
+        assert!(!c_next_is_local(&running("su -")));
+        assert!(!c_next_is_local(&running("docker exec -it app sh")));
+        assert!(!c_next_is_local(&core()), "no foreground at the prompt");
+    }
+
+    fn c_next_is_local(c: &Core) -> bool {
+        c.next_level_is_local()
     }
 
     #[test]

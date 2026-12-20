@@ -19,23 +19,25 @@
 //!
 //! Nothing here returns or logs a secret value. Errors are strings that name a provider, model or header.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::timeout;
 
-use super::models::{FetchedModel, merge_fetched, models_url_for};
+use super::models::{FetchedModel, RemovedModel, merge_fetched, models_refresh_due, models_url_for, reconcile_default};
 use super::resolve::{self, api_key_for, headers_for};
 use super::secrets::{SecretMap, Secrets, api_key_name, header_secret_name, provider_prefix};
 use super::{
-    AgentSettings, ApprovalSettings, IntegrationSettings, LimitsSettings, ModelRef, ModelSource, Provider, SETTINGS_FILE,
+    AgentSettings, ApprovalSettings, IntegrationSettings, LimitsSettings, Model, ModelRef, Provider, SETTINGS_FILE,
     Settings, SettingsError, last_good_path, read_checked, save, settings_path, write_private_atomic,
 };
 use crate::core::chat::agent_loop::{LlmSettings, USER_AGENT, new_conversation_id};
@@ -118,14 +120,46 @@ pub struct SaveProviderInput {
     /// headers that are not secret are ignored. Holds secrets, so there is no `Debug`.
     #[serde(default)]
     pub header_secrets: BTreeMap<String, String>,
+    /// When `Some`, the default model is replaced with it in this same save, before validation. This lets a default
+    /// model rename carry its reference atomically. `None` (or absent) leaves the default alone.
+    #[serde(default)]
+    pub default_model: Option<ModelRef>,
+    /// The provider's models as the editor loaded them. When `Some`, the save is refused (nothing written, secrets
+    /// untouched) if the stored models no longer match: they changed in the background meanwhile. `None` for a new
+    /// provider, or when no check is wanted.
+    #[serde(default)]
+    pub base_models: Option<Vec<Model>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FetchSummary {
     pub added: usize,
     pub updated: usize,
     pub removed: usize,
+    pub removed_models: Vec<RemovedModel>,
     pub total: usize,
+}
+
+/// The outcome of an all-provider model-list refresh check (see `SettingsService::refresh_models_if_due`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ModelRefreshOutcome {
+    /// A refresh is already running; this call did nothing.
+    Busy,
+    /// The last successful refresh is recent enough (or nothing is fetchable), so nothing was fetched.
+    NotDue,
+    /// The fetchable providers were fetched. `complete` is set only when every plan succeeded, which is also the
+    /// only case that advances `last_models_refresh_at`; on a partial failure the successful merges are committed
+    /// but the timestamp stays where it was, so the next check retries.
+    Refreshed {
+        // Boxed so the outcome enum stays small (clippy::large_enum_variant); serialization is transparent.
+        view: Box<SettingsView>,
+        added: usize,
+        updated: usize,
+        removed: Vec<RemovedModel>,
+        complete: bool,
+        failed_providers: Vec<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -197,6 +231,18 @@ pub struct SettingsService {
     /// Held only to read or replace the in-memory copy.
     state: Mutex<State>,
     secrets: Arc<Secrets>,
+    /// An all-provider refresh is running. Held (via `RefreshGuard`) for the whole refresh, network included, so a
+    /// second check answers `Busy` instead of fetching twice. Never held with the write lock.
+    refreshing: AtomicBool,
+}
+
+/// Clears `refreshing` on drop, errors and panics included.
+struct RefreshGuard<'a>(&'a AtomicBool);
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl SettingsService {
@@ -218,7 +264,13 @@ impl SettingsService {
             }
         };
         let state = State { settings, mode, last_good_available: last_good_ok(config_dir) };
-        Self { dir: config_dir.to_path_buf(), write: Mutex::new(()), state: Mutex::new(state), secrets }
+        Self {
+            dir: config_dir.to_path_buf(),
+            write: Mutex::new(()),
+            state: Mutex::new(state),
+            secrets,
+            refreshing: AtomicBool::new(false),
+        }
     }
 
     /// The current state. While the file is broken it is read again first, so a fixed file takes effect on this call.
@@ -487,8 +539,16 @@ impl SettingsService {
     pub fn save_provider(&self, input: SaveProviderInput) -> Result<SettingsView, String> {
         let _write = lock(&self.write);
         let settings = self.writable()?;
-        let SaveProviderInput { mut provider, api_key, header_secrets } = input;
+        let SaveProviderInput { mut provider, api_key, header_secrets, default_model, base_models } = input;
         let id = provider.id.clone();
+
+        // A stale edit: the models changed in the background since the editor loaded them. Refuse before any
+        // secret is touched, so the background change and the stored secrets both keep standing.
+        if let Some(base) = &base_models
+            && settings.provider(&id).map(|p| &p.models) != Some(base)
+        {
+            return Err(format!("provider {id:?} changed in the background; reopen the provider and try again"));
+        }
 
         let mut problems = Vec::new();
         let mut sets: Vec<(String, String)> = Vec::new();
@@ -541,6 +601,11 @@ impl SettingsService {
         match candidate.providers.iter_mut().find(|p| p.id == id) {
             Some(existing) => *existing = provider,
             None => candidate.providers.push(provider),
+        }
+        // A carried default (see `SaveProviderInput::default_model`) lands in the same save, so a rename and its
+        // default reference validate together or not at all.
+        if let Some(default) = default_model {
+            candidate.default_model = Some(default);
         }
         if let Err(list) = candidate.validate() {
             problems.extend(list);
@@ -662,9 +727,10 @@ impl SettingsService {
         Ok(FetchPlan { url, api_key, headers })
     }
 
-    /// Folds a fetched model list into provider `id`. A default model that is no longer listed keeps its entry, so the
-    /// default never disappears on a refresh. A default variant that is no longer on the merged model is cleared, so
-    /// the default falls back to the base model.
+    /// Folds a fetched model list into provider `id`. Fetched models the provider no longer lists are removed,
+    /// the default included; a removed default is replaced per `reconcile_default` (first remaining model of this
+    /// provider, else of any provider, else no default), and a default variant the merge dropped is cleared. This
+    /// is a manual fetch: `last_models_refresh_at` is left alone.
     pub fn apply_fetched(&self, id: &str, fetched: Vec<FetchedModel>) -> Result<(SettingsView, FetchSummary), String> {
         // An empty list would remove every fetched model, so it is refused before anything is read or changed.
         if fetched.is_empty() {
@@ -673,45 +739,146 @@ impl SettingsService {
         let _write = lock(&self.write);
         let mut candidate = self.writable()?;
         let index = candidate.providers.iter().position(|p| p.id == id).ok_or_else(|| no_provider(id))?;
-        let default_id: Option<String> =
-            candidate.default_model.as_ref().filter(|d| d.provider_id == id).map(|d| d.model_id.clone());
 
-        let provider = &mut candidate.providers[index];
-        let before = provider.models.clone();
-        let fresh: BTreeSet<String> = fetched.iter().map(|m| m.id.clone()).collect();
-        let existing: HashSet<&str> = before.iter().map(|m| m.id.as_str()).collect();
-        let is_default = |model_id: &str| default_id.as_deref() == Some(model_id);
-        let fetched_before = || before.iter().filter(|m| m.source == ModelSource::Fetched);
+        let report = merge_fetched(&mut candidate.providers[index], fetched);
+        let total = candidate.providers[index].models.len();
+        reconcile_default(&mut candidate, &[id]);
         let summary = FetchSummary {
-            added: fresh.iter().filter(|m| !existing.contains(m.as_str())).count(),
-            updated: fetched_before().filter(|m| fresh.contains(&m.id)).count(),
-            removed: fetched_before().filter(|m| !fresh.contains(&m.id) && !is_default(&m.id)).count(),
-            total: 0,
+            added: report.added,
+            updated: report.updated,
+            removed: report.removed.len(),
+            removed_models: report.removed,
+            total,
         };
-
-        merge_fetched(provider, fetched);
-        if let Some(default) = &default_id
-            && provider.model(default).is_none()
-            && let Some(position) = before.iter().position(|m| &m.id == default)
-        {
-            provider.models.insert(position.min(provider.models.len()), before[position].clone());
-        }
-        // A fetch replaces the auto variants. When the default's variant is gone from the merged model, the default
-        // falls back to the base model; a stale variant would fail validation below.
-        let variant_gone = match &candidate.default_model {
-            Some(default) if default.provider_id == id => match &default.variant {
-                Some(variant) => provider.model(&default.model_id).is_none_or(|m| m.variant(variant).is_none()),
-                None => false,
-            },
-            _ => false,
-        };
-        if variant_gone {
-            candidate.default_model.as_mut().expect("the default was checked just above").variant = None;
-        }
-        let total = provider.models.len();
 
         self.commit(candidate)?;
-        Ok((self.view()?, FetchSummary { total, ..summary }))
+        Ok((self.view()?, summary))
+    }
+
+    /// Refreshes every fetchable provider's model list, at most once a day (`models_refresh_due` on
+    /// `last_models_refresh_at`). A provider with no model-list URL, no stored API key, or a missing secret-header
+    /// value is skipped silently (a local plain-http provider may run without a key); a secret-store or header
+    /// resolution failure counts as that provider failing. The plans are built first, fetched concurrently outside
+    /// every lock, then folded into the settings as they stand when the answers arrive (never into the pre-fetch
+    /// snapshot): a provider deleted or re-pointed at a different list URL meanwhile fails as stale. Successful
+    /// merges are committed even when others fail, one `reconcile_default` runs over all of them, and the timestamp
+    /// advances only when every plan succeeded. `fetch` is the network call, given the provider id and its plan.
+    pub async fn refresh_models_if_due<F, Fut>(
+        &self,
+        now: u64,
+        fetch: F,
+    ) -> Result<ModelRefreshOutcome, String>
+    where
+        F: Fn(String, FetchPlan) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<Vec<FetchedModel>, String>> + Send,
+    {
+        if self.refreshing.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Ok(ModelRefreshOutcome::Busy);
+        }
+        let _guard = RefreshGuard(&self.refreshing);
+
+        // A broken file (or a last-good session) refuses before any network call.
+        let base = self.writable()?;
+        if !models_refresh_due(base.last_models_refresh_at, now) {
+            return Ok(ModelRefreshOutcome::NotDue);
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut plans: Vec<(String, String, FetchPlan)> = Vec::new();
+        for provider in &base.providers {
+            let Some(url) = models_url_for(provider) else {
+                continue;
+            };
+            let api_key = match api_key_for(provider, &self.secrets) {
+                Ok(key) => key,
+                Err(resolve::ResolveError::MissingApiKey { .. }) => continue,
+                Err(_) => {
+                    failures.push(provider.id.clone());
+                    continue;
+                }
+            };
+            let headers = match headers_for(provider, &self.secrets) {
+                Ok(headers) => headers,
+                Err(resolve::ResolveError::MissingHeaderSecret { .. }) => continue,
+                Err(_) => {
+                    failures.push(provider.id.clone());
+                    continue;
+                }
+            };
+            let headers = match resolve::resolve_headers_for_fetch(&headers) {
+                Ok(headers) => headers,
+                Err(_) => {
+                    failures.push(provider.id.clone());
+                    continue;
+                }
+            };
+            plans.push((provider.id.clone(), url.clone(), FetchPlan { url, api_key, headers }));
+        }
+        if plans.is_empty() && failures.is_empty() {
+            return Ok(ModelRefreshOutcome::NotDue);
+        }
+
+        let metas: Vec<(String, String)> =
+            plans.iter().map(|(id, url, _)| (id.clone(), url.clone())).collect();
+        let futures: Vec<Fut> = plans.into_iter().map(|(id, _url, plan)| fetch(id, plan)).collect();
+        let results = join_all(futures).await;
+
+        let (added, updated, removed, complete) = {
+            let _write = lock(&self.write);
+            // Re-read under the write lock: edits made while the fetches ran are the ones this builds on.
+            let mut candidate = self.writable()?;
+            let before = candidate.clone();
+            let mut applied: Vec<String> = Vec::new();
+            let mut added = 0usize;
+            let mut updated = 0usize;
+            let mut removed: Vec<RemovedModel> = Vec::new();
+            for ((id, url), result) in metas.iter().zip(results) {
+                let fetched = match result {
+                    Ok(list) if !list.is_empty() => list,
+                    _ => {
+                        failures.push(id.clone());
+                        continue;
+                    }
+                };
+                let Some(index) = candidate.providers.iter().position(|p| p.id == *id) else {
+                    failures.push(id.clone());
+                    continue;
+                };
+                if models_url_for(&candidate.providers[index]).as_deref() != Some(url.as_str()) {
+                    // The plan was built for a different list URL than the provider has now: stale, skip it.
+                    failures.push(id.clone());
+                    continue;
+                }
+                let report = merge_fetched(&mut candidate.providers[index], fetched);
+                added += report.added;
+                updated += report.updated;
+                removed.extend(report.removed);
+                applied.push(id.clone());
+            }
+            if !applied.is_empty() {
+                let applied_refs: Vec<&str> = applied.iter().map(String::as_str).collect();
+                reconcile_default(&mut candidate, &applied_refs);
+            }
+            let complete = !metas.is_empty() && failures.is_empty() && applied.len() == metas.len();
+            if complete {
+                candidate.last_models_refresh_at = Some(now);
+            }
+            if candidate != before {
+                candidate.validate().map_err(|problems| problems.join("; "))?;
+                self.commit(candidate)?;
+            }
+            (added, updated, removed, complete)
+        };
+
+        let view = Box::new(self.view()?);
+        Ok(ModelRefreshOutcome::Refreshed {
+            view,
+            added,
+            updated,
+            removed,
+            complete,
+            failed_providers: failures,
+        })
     }
 
     /// The saved default model and the settings it comes from. `Ok(None)` when there is none in normal operation, so
@@ -862,8 +1029,8 @@ mod tests {
     use super::super::secrets::MemoryStore;
     use super::super::test_support::TempDir;
     use super::super::{
-        AgentRequests, AgentSettings, ApprovalMode, ApprovalSettings, HeaderEntry, IntegrationSettings, Model, ModelVariant,
-        Nested, OnDenied, VariantSource, last_good_path, load, save as save_file,
+        AgentRequests, AgentSettings, ApprovalMode, ApprovalSettings, HeaderEntry, IntegrationSettings, Model,
+        ModelSource, ModelVariant, Nested, OnDenied, VariantSource, last_good_path, load, save as save_file,
     };
     use super::*;
     use crate::core::skills::SkillLevel;
@@ -907,7 +1074,7 @@ mod tests {
     }
 
     fn input(provider: Provider) -> SaveProviderInput {
-        SaveProviderInput { provider, api_key: None, header_secrets: BTreeMap::new() }
+        SaveProviderInput { provider, api_key: None, header_secrets: BTreeMap::new(), default_model: None, base_models: None }
     }
 
     fn with_key(provider: Provider, key: &str) -> SaveProviderInput {
@@ -983,6 +1150,8 @@ mod tests {
             provider: plain,
             api_key: Some(String::new()),
             header_secrets: BTreeMap::new(),
+            default_model: None,
+            base_models: None,
         })
         .unwrap();
         assert_eq!(view.secrets["acme"], SecretsPresent { api_key: false, headers: vec![] });
@@ -1640,8 +1809,111 @@ mod tests {
         assert!(!json.contains(KEY) && !json.contains(HEADER));
     }
 
+    fn fetched_model(id: &str) -> FetchedModel {
+        FetchedModel { id: id.into(), context: None, vision: None, variants: Vec::new() }
+    }
+
+    /// Rewrites the saved stamp and returns a service that reads it (the fixture service keeps its in-memory copy).
+    fn set_refresh_stamp(f: &Fixture, stamp: Option<u64>) -> SettingsService {
+        let mut saved = load(f.dir.path()).unwrap();
+        saved.last_models_refresh_at = stamp;
+        save_file(f.dir.path(), &saved).unwrap();
+        service_on(&f.dir, &f.store)
+    }
+
+    fn expect_refreshed(outcome: ModelRefreshOutcome) -> (SettingsView, usize, usize, Vec<RemovedModel>, bool, Vec<String>) {
+        match outcome {
+            ModelRefreshOutcome::Refreshed { view, added, updated, removed, complete, failed_providers } => {
+                (*view, added, updated, removed, complete, failed_providers)
+            }
+            other => panic!("expected Refreshed, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn a_refresh_keeps_the_default_and_reports_what_changed() {
+    fn a_carried_default_rename_saves_atomically_with_its_variant_and_secret() {
+        let f = fixture();
+        let mut p = provider("acme");
+        let mut big = model("big", ModelSource::Custom);
+        big.variants = vec![manual_variant("fast")];
+        p.models = vec![big];
+        f.service.save_provider(with_key(p, KEY)).unwrap();
+        f.service
+            .set_default_model(Some(ModelRef {
+                provider_id: "acme".into(),
+                model_id: "big".into(),
+                variant: Some("fast".into()),
+            }))
+            .unwrap();
+
+        let mut renamed = provider("acme");
+        let mut renamed_model = model("big-renamed", ModelSource::Custom);
+        renamed_model.variants = vec![manual_variant("fast")];
+        renamed.models = vec![renamed_model];
+        let mut save = with_key(renamed, OTHER_KEY);
+        save.default_model = Some(ModelRef {
+            provider_id: "acme".into(),
+            model_id: "big-renamed".into(),
+            variant: Some("fast".into()),
+        });
+        let view = f.service.save_provider(save).unwrap();
+        assert_eq!(
+            view.settings.default_model,
+            Some(ModelRef {
+                provider_id: "acme".into(),
+                model_id: "big-renamed".into(),
+                variant: Some("fast".into()),
+            })
+        );
+        assert!(view.settings.providers[0].model("big-renamed").is_some());
+        assert!(f.store.stored().unwrap().contains(OTHER_KEY), "the secret saved in the same change");
+    }
+
+    #[test]
+    fn an_invalid_carried_default_is_refused_and_nothing_changes() {
+        let f = fixture();
+        f.service.save_provider(with_key(provider("acme"), KEY)).unwrap();
+        f.service.set_default_model(Some(model_ref("acme", "big"))).unwrap();
+        let blob_before = f.store.stored();
+        let file_before = read_file(&f.dir);
+
+        let mut save = with_key(provider("acme"), OTHER_KEY);
+        save.default_model = Some(model_ref("acme", "nope"));
+        let err = f.service.save_provider(save).unwrap_err();
+        assert!(err.contains("not listed"), "{err}");
+        assert_eq!(f.store.stored(), blob_before, "the secret was written");
+        assert_eq!(read_file(&f.dir), file_before, "settings.json was written");
+        assert_eq!(f.service.view().unwrap().settings.default_model, Some(model_ref("acme", "big")));
+    }
+
+    #[test]
+    fn a_stale_base_models_edit_is_refused_untouched_and_a_matching_one_saves() {
+        let f = fixture();
+        f.service.save_provider(with_key(provider("acme"), KEY)).unwrap();
+        let current = f.service.view().unwrap().settings.providers[0].models.clone();
+        let blob_before = f.store.stored();
+        let file_before = read_file(&f.dir);
+
+        let mut stale_provider = provider("acme");
+        stale_provider.name = "Renamed".into();
+        let mut stale = with_key(stale_provider.clone(), OTHER_KEY);
+        stale.base_models = Some(vec![model("stale", ModelSource::Custom)]);
+        let err = f.service.save_provider(stale).unwrap_err();
+        assert!(err.contains("changed in the background"), "{err}");
+        assert_eq!(f.store.stored(), blob_before, "the secret was written");
+        assert_eq!(read_file(&f.dir), file_before, "settings.json was written");
+
+        let mut matching = with_key(stale_provider, OTHER_KEY);
+        matching.base_models = Some(current);
+        let view = f.service.save_provider(matching).unwrap();
+        assert_eq!(view.settings.providers[0].name, "Renamed");
+        assert!(f.store.stored().unwrap().contains(OTHER_KEY));
+    }
+
+    /// A refresh that removes the default model drops it like any other fetched model, reports it, and moves the
+    /// default to the first remaining model of the same provider.
+    #[test]
+    fn a_refresh_removes_the_default_and_reports_what_changed() {
         let f = fixture();
         let mut p = provider("acme");
         p.models = vec![
@@ -1651,22 +1923,35 @@ mod tests {
         ];
         f.service.save_provider(with_key(p, KEY)).unwrap();
         f.service.set_default_model(Some(model_ref("acme", "gone"))).unwrap();
+        let service = set_refresh_stamp(&f, Some(123));
 
         let fetched = vec![
             FetchedModel { id: "kept".into(), context: Some(2_000), vision: None, variants: Vec::new() },
             FetchedModel { id: "fresh".into(), context: None, vision: None, variants: Vec::new() },
         ];
-        let (view, summary) = f.service.apply_fetched("acme", fetched.clone()).unwrap();
-        assert_eq!(summary, FetchSummary { added: 1, updated: 1, removed: 0, total: 4 });
+        let (view, summary) = service.apply_fetched("acme", fetched.clone()).unwrap();
+        assert_eq!(
+            summary,
+            FetchSummary {
+                added: 1,
+                updated: 1,
+                removed: 1,
+                removed_models: vec![RemovedModel { provider_id: "acme".into(), model_id: "gone".into() }],
+                total: 3,
+            }
+        );
         let ids: Vec<&str> = view.settings.providers[0].models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["mine", "kept", "gone", "fresh"]);
+        assert_eq!(ids, vec!["mine", "kept", "fresh"]);
         assert_eq!(view.settings.providers[0].models[1].provider_context, Some(2_000));
-        assert_eq!(view.settings.default_model, Some(model_ref("acme", "gone")));
+        assert_eq!(view.settings.default_model, Some(model_ref("acme", "mine")), "the first remaining model takes over");
+        assert_eq!(view.settings.last_models_refresh_at, Some(123), "a manual fetch leaves the refresh timestamp alone");
 
-        // Once it is no longer the default, the same refresh drops it.
-        f.service.set_default_model(None).unwrap();
-        let (view, summary) = f.service.apply_fetched("acme", fetched).unwrap();
-        assert_eq!(summary, FetchSummary { added: 0, updated: 2, removed: 1, total: 3 });
+        // The same list again changes nothing but the counts that follow from it.
+        let (view, summary) = service.apply_fetched("acme", fetched).unwrap();
+        assert_eq!(
+            summary,
+            FetchSummary { added: 0, updated: 2, removed: 0, removed_models: Vec::new(), total: 3 }
+        );
         assert!(view.settings.providers[0].model("gone").is_none());
     }
 
@@ -1755,9 +2040,10 @@ mod tests {
         assert_eq!(view.settings.default_model.as_ref().unwrap().variant, Some("mine".to_string()));
     }
 
-    /// A removed default model is re-inserted whole, variants included, so its variant still checks out.
+    /// A removed default model is gone, variants included: the default moves to the first remaining model with no
+    /// variant, and the removal names the old default.
     #[test]
-    fn a_removed_default_keeps_its_variants_when_it_is_reinserted() {
+    fn a_removed_default_is_replaced_and_its_variant_dropped() {
         let f = fixture();
         let mut p = provider("acme");
         p.models = vec![Model {
@@ -1779,10 +2065,13 @@ mod tests {
             .unwrap();
 
         let fetched = vec![FetchedModel { id: "other".into(), context: None, vision: None, variants: Vec::new() }];
-        let (view, _) = f.service.apply_fetched("acme", fetched).unwrap();
-        let reinserted = view.settings.providers[0].model("big").unwrap();
-        assert_eq!(reinserted.variants, vec![auto_variant("fast")]);
-        assert_eq!(view.settings.default_model.as_ref().unwrap().variant, Some("fast".to_string()));
+        let (view, summary) = f.service.apply_fetched("acme", fetched).unwrap();
+        assert!(view.settings.providers[0].model("big").is_none(), "the removed default is not kept");
+        assert_eq!(view.settings.default_model, Some(model_ref("acme", "other")));
+        assert_eq!(
+            summary.removed_models,
+            vec![RemovedModel { provider_id: "acme".into(), model_id: "big".into() }]
+        );
     }
 
     #[test]
@@ -1829,6 +2118,381 @@ mod tests {
         no_list.chat_url = "https://api.nolist.test/v1/responses".into();
         f.service.save_provider(with_key(no_list, KEY)).unwrap();
         assert!(f.service.provider_for_fetch("nolist").unwrap_err().contains("no model list URL"));
+    }
+
+    #[tokio::test]
+    async fn a_successful_refresh_merges_reports_removals_and_stamps_the_time() {
+        let f = fixture();
+        let mut p = provider("acme");
+        p.models = vec![
+            model("mine", ModelSource::Custom),
+            model("kept", ModelSource::Fetched),
+            model("gone", ModelSource::Fetched),
+        ];
+        f.service.save_provider(with_key(p, KEY)).unwrap();
+        f.service.set_default_model(Some(model_ref("acme", "gone"))).unwrap();
+
+        let now = 1_700_000_000;
+        let outcome = f
+            .service
+            .refresh_models_if_due(now, |_id, _plan| async move {
+                Ok(vec![
+                    FetchedModel { context: Some(2_000), ..fetched_model("kept") },
+                    fetched_model("fresh"),
+                ])
+            })
+            .await
+            .unwrap();
+        let (view, added, updated, removed, complete, failed) = expect_refreshed(outcome);
+        assert!(complete);
+        assert!(failed.is_empty());
+        assert_eq!((added, updated), (1, 1));
+        assert_eq!(removed, vec![RemovedModel { provider_id: "acme".into(), model_id: "gone".into() }]);
+        assert_eq!(view.settings.last_models_refresh_at, Some(now));
+        let ids: Vec<&str> = view.settings.providers[0].models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["mine", "kept", "fresh"], "custom kept, fetched updated and added");
+        assert_eq!(view.settings.providers[0].model("mine").unwrap().source, ModelSource::Custom);
+        assert_eq!(view.settings.providers[0].model("kept").unwrap().provider_context, Some(2_000));
+        assert_eq!(view.settings.default_model, Some(model_ref("acme", "mine")), "same-provider fallback");
+    }
+
+    #[tokio::test]
+    async fn a_recent_stamp_is_not_due_and_the_interval_boundary_is() {
+        let f = fixture();
+        f.service.save_provider(with_key(provider("acme"), KEY)).unwrap();
+        let now = 1_700_000_000;
+        let service = set_refresh_stamp(&f, Some(now - 100));
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        let outcome = service
+            .refresh_models_if_due(now, move |_id, _plan| {
+                let flag = flag.clone();
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(vec![fetched_model("big")])
+                }
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ModelRefreshOutcome::NotDue));
+        assert!(!called.load(Ordering::SeqCst), "the fetch ran although not due");
+
+        // Exactly one interval later is due again.
+        let service = set_refresh_stamp(&f, Some(now - 86_400));
+        let outcome = service
+            .refresh_models_if_due(now, |_id, _plan| async move { Ok(vec![fetched_model("big")]) })
+            .await
+            .unwrap();
+        let (view, _, _, _, complete, _) = expect_refreshed(outcome);
+        assert!(complete);
+        assert_eq!(view.settings.last_models_refresh_at, Some(now));
+    }
+
+    #[tokio::test]
+    async fn providers_without_a_url_or_key_are_skipped_and_refresh_still_completes() {
+        let f = fixture();
+        f.service.save_provider(with_key(provider("acme"), KEY)).unwrap();
+        f.service.save_provider(input(provider("nokey"))).unwrap();
+        let mut nourl = provider("nourl");
+        nourl.chat_url = "https://api.nourl.test/v1/responses".into();
+        f.service.save_provider(with_key(nourl, OTHER_KEY)).unwrap();
+
+        let called: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = called.clone();
+        let outcome = f
+            .service
+            .refresh_models_if_due(1_700_000_000, move |id, _plan| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+                    Ok(vec![fetched_model("big"), fetched_model("fresh")])
+                }
+            })
+            .await
+            .unwrap();
+        let (view, _, _, _, complete, failed) = expect_refreshed(outcome);
+        assert!(complete, "skipped providers do not block completion");
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(called.lock().unwrap_or_else(|e| e.into_inner()).as_slice(), ["acme"]);
+        assert_eq!(view.settings.last_models_refresh_at, Some(1_700_000_000));
+
+        // And when nothing is fetchable at all, the check is simply not due.
+        let g = fixture();
+        g.service.save_provider(input(provider("nokey"))).unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        let outcome = g
+            .service
+            .refresh_models_if_due(1_700_000_000, move |_id, _plan| {
+                let flag = flag.clone();
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(vec![fetched_model("big")])
+                }
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ModelRefreshOutcome::NotDue));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(g.service.view().unwrap().settings.last_models_refresh_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_local_plain_http_provider_without_a_key_is_fetchable() {
+        let f = fixture();
+        let mut p = provider("local");
+        p.chat_url = "http://127.0.0.1:11434/v1/chat/completions".into();
+        p.models = vec![model("old", ModelSource::Fetched)];
+        f.service.save_provider(input(p)).unwrap();
+
+        let key_seen: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new("unset".into()));
+        let seen = key_seen.clone();
+        let outcome = f
+            .service
+            .refresh_models_if_due(1_700_000_000, move |_id, plan| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock().unwrap_or_else(|e| e.into_inner()) = plan.api_key;
+                    Ok(vec![fetched_model("old"), fetched_model("new")])
+                }
+            })
+            .await
+            .unwrap();
+        let (view, added, _, _, complete, _) = expect_refreshed(outcome);
+        assert!(complete);
+        assert_eq!(added, 1);
+        assert_eq!(key_seen.lock().unwrap_or_else(|e| e.into_inner()).as_str(), "", "no key is fetched with an empty key");
+        assert!(view.settings.providers[0].model("new").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_partial_failure_commits_the_successes_and_keeps_the_old_timestamp() {
+        let f = fixture();
+        let mut acme = provider("acme");
+        acme.models = vec![model("big", ModelSource::Fetched)];
+        f.service.save_provider(with_key(acme, KEY)).unwrap();
+        let mut other = provider("other");
+        other.models = vec![model("big", ModelSource::Fetched)];
+        f.service.save_provider(with_key(other, OTHER_KEY)).unwrap();
+        let service = set_refresh_stamp(&f, Some(1_000));
+
+        let outcome = service
+            .refresh_models_if_due(1_000 + 86_400, |id, _plan| async move {
+                if id == "acme" {
+                    Ok(vec![fetched_model("big"), fetched_model("fresh")])
+                } else {
+                    Err("boom".to_string())
+                }
+            })
+            .await
+            .unwrap();
+        let (view, added, _, _, complete, failed) = expect_refreshed(outcome);
+        assert!(!complete);
+        assert_eq!(failed, vec!["other".to_string()]);
+        assert_eq!(added, 1);
+        assert_eq!(view.settings.last_models_refresh_at, Some(1_000), "the stamp stays old so the next check retries");
+        assert!(view.settings.provider("acme").unwrap().model("fresh").is_some(), "the success was committed");
+        assert!(view.settings.provider("other").unwrap().model("fresh").is_none(), "the failure was left alone");
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_and_an_all_failed_refresh_change_nothing() {
+        let f = fixture();
+        let mut p = provider("acme");
+        p.models = vec![model("mine", ModelSource::Custom), model("kept", ModelSource::Fetched)];
+        f.service.save_provider(with_key(p, KEY)).unwrap();
+        let before = f.service.view().unwrap().settings;
+
+        let outcome = f
+            .service
+            .refresh_models_if_due(1_700_000_000, |_id, _plan| async move { Ok(Vec::new()) })
+            .await
+            .unwrap();
+        let (view, _, _, _, complete, failed) = expect_refreshed(outcome);
+        assert!(!complete);
+        assert_eq!(failed, vec!["acme".to_string()]);
+        assert_eq!(view.settings, before, "an empty list must not wipe the saved models");
+    }
+
+    #[tokio::test]
+    async fn an_all_failed_refresh_reports_every_provider_and_keeps_the_timestamp() {
+        let f = fixture();
+        f.service.save_provider(with_key(provider("acme"), KEY)).unwrap();
+        f.service.save_provider(with_key(provider("other"), OTHER_KEY)).unwrap();
+        let before = f.service.view().unwrap().settings;
+
+        let outcome = f
+            .service
+            .refresh_models_if_due(1_700_000_000, |_id, _plan| async move { Err("boom".to_string()) })
+            .await
+            .unwrap();
+        let (view, added, updated, removed, complete, failed) = expect_refreshed(outcome);
+        assert!(!complete);
+        assert_eq!(failed, vec!["acme".to_string(), "other".to_string()]);
+        assert_eq!((added, updated, removed.len()), (0, 0, 0));
+        assert_eq!(view.settings, before);
+    }
+
+    #[tokio::test]
+    async fn a_second_refresh_while_one_is_running_is_busy() {
+        let f = fixture();
+        f.service.save_provider(with_key(provider("acme"), KEY)).unwrap();
+        let service = Arc::new(service_on(&f.dir, &f.store));
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let fetch = {
+            let started = started.clone();
+            let release = release.clone();
+            move |_id: String, _plan: FetchPlan| {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(vec![fetched_model("big")])
+                }
+            }
+        };
+        let first = {
+            let service = service.clone();
+            tokio::spawn(async move { service.refresh_models_if_due(1_700_000_000, fetch).await })
+        };
+        for _ in 0..1_000 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(started.load(Ordering::SeqCst), "the first fetch never started");
+
+        let second = service
+            .refresh_models_if_due(1_700_000_000, |_id, _plan| async move { Ok(vec![fetched_model("big")]) })
+            .await
+            .unwrap();
+        assert!(matches!(second, ModelRefreshOutcome::Busy));
+
+        release.store(true, Ordering::SeqCst);
+        let (_, _, _, _, complete, _) = expect_refreshed(first.await.unwrap().unwrap());
+        assert!(complete, "the first refresh finishes once released");
+    }
+
+    #[tokio::test]
+    async fn a_broken_or_last_good_file_refuses_a_refresh_before_any_fetch() {
+        let called = Arc::new(AtomicBool::new(false));
+        let make_fetch = |called: &Arc<AtomicBool>| {
+            let flag = called.clone();
+            move |_id: String, _plan: FetchPlan| {
+                let flag = flag.clone();
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(vec![fetched_model("big")])
+                }
+            }
+        };
+
+        let f = fixture();
+        break_settings(&f);
+        let service = service_on(&f.dir, &f.store);
+        let err = service.refresh_models_if_due(1_700_000_000, make_fetch(&called)).await.unwrap_err();
+        assert!(err.contains("unchanged"), "{err}");
+        assert!(!called.load(Ordering::SeqCst), "a fetch ran on a broken file");
+
+        let g = fixture();
+        launched_with_good_settings(&g);
+        break_settings(&g);
+        let service = service_on(&g.dir, &g.store);
+        service.use_last_good().unwrap();
+        let err = service.refresh_models_if_due(1_700_000_000, make_fetch(&called)).await.unwrap_err();
+        assert!(err.contains("broken"), "{err}");
+        assert!(!called.load(Ordering::SeqCst), "a fetch ran in last-good mode");
+    }
+
+    #[tokio::test]
+    async fn a_secret_store_failure_is_a_plan_failure_not_a_skip() {
+        let f = fixture();
+        f.service.save_provider(with_key(provider("acme"), KEY)).unwrap();
+        f.store.set_fail_loads(true);
+        // A fresh service, so its secret cache is empty and the read really hits the failing store.
+        let service = service_on(&f.dir, &f.store);
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        let outcome = service
+            .refresh_models_if_due(1_700_000_000, move |_id, _plan| {
+                let flag = flag.clone();
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(vec![fetched_model("big")])
+                }
+            })
+            .await
+            .unwrap();
+        let (view, _, _, _, complete, failed) = expect_refreshed(outcome);
+        assert!(!complete);
+        assert_eq!(failed, vec!["acme".to_string()], "a store failure fails the provider instead of skipping it");
+        assert!(!called.load(Ordering::SeqCst), "no plan was built, so nothing was fetched");
+        assert_eq!(view.settings.last_models_refresh_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_provider_repointed_during_the_fetch_is_a_stale_failure() {
+        let f = fixture();
+        let mut p = provider("acme");
+        p.models = vec![model("big", ModelSource::Fetched)];
+        f.service.save_provider(with_key(p, KEY)).unwrap();
+        let service = Arc::new(service_on(&f.dir, &f.store));
+
+        let repoint = {
+            let service = service.clone();
+            move |_id: String, _plan: FetchPlan| {
+                let service = service.clone();
+                async move {
+                    // The user edits the provider mid-fetch: same models, a different list URL.
+                    let mut edited = service.view().unwrap().settings.providers[0].clone();
+                    edited.models_url = Some("https://api.acme.test/v2/models".into());
+                    service.save_provider(input(edited)).unwrap();
+                    Ok(vec![fetched_model("big"), fetched_model("fresh")])
+                }
+            }
+        };
+        let outcome = service.refresh_models_if_due(1_700_000_000, repoint).await.unwrap();
+        let (view, added, _, _, complete, failed) = expect_refreshed(outcome);
+        assert!(!complete);
+        assert_eq!(failed, vec!["acme".to_string()]);
+        assert_eq!(added, 0, "the stale answer was not folded in");
+        assert!(view.settings.providers[0].model("fresh").is_none());
+        assert_eq!(view.settings.providers[0].models_url.as_deref(), Some("https://api.acme.test/v2/models"));
+        assert_eq!(view.settings.last_models_refresh_at, None);
+    }
+
+    #[test]
+    fn the_refresh_outcome_serializes_with_its_status_tag() {
+        assert_eq!(serde_json::to_value(ModelRefreshOutcome::Busy).unwrap(), serde_json::json!({"status": "busy"}));
+        assert_eq!(
+            serde_json::to_value(ModelRefreshOutcome::NotDue).unwrap(),
+            serde_json::json!({"status": "not_due"})
+        );
+
+        let f = fixture();
+        let view = f.service.view().unwrap();
+        let refreshed = ModelRefreshOutcome::Refreshed {
+            view: Box::new(view),
+            added: 1,
+            updated: 2,
+            removed: vec![RemovedModel { provider_id: "acme".into(), model_id: "gone".into() }],
+            complete: false,
+            failed_providers: vec!["other".into()],
+        };
+        let json = serde_json::to_value(refreshed).unwrap();
+        assert_eq!(json["status"], "refreshed");
+        assert_eq!(json["added"], 1);
+        assert_eq!(json["updated"], 2);
+        assert_eq!(json["complete"], false);
+        assert_eq!(json["failed_providers"], serde_json::json!(["other"]));
+        assert_eq!(json["removed"][0]["provider_id"], "acme");
+        assert_eq!(json["removed"][0]["model_id"], "gone");
+        assert!(json["view"]["settings"].is_object());
     }
 
     /// Serves one request with the given status line and body, then closes the connection.

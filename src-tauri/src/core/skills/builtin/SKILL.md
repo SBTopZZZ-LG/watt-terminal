@@ -9,7 +9,7 @@ Load this when the user asks how to do something in Watt, or when a tool you exp
 Files of this skill (read one with the skill tool and its `file` argument):
 - `ui.md`: where things are, and the steps for each common task. Labels are exact UI text.
 - `troubleshooting.md`: what to check when a tool is missing, an approval is refused, a skill does not show, or settings are broken.
-- `state`: a live, redacted snapshot of this setup, read now. It has the app version, the folders, each provider (chat host only, API key set or not set, header names only), each MCP server with its live state, the approvals, the limits, the skills, and whether new terminals are visible to the agent. Read it first when the answer depends on this setup. It does not list the terminals or the chats; use `list_terminals` for the terminals this chat can see, and `ui.md` for the tabs and chats UI.
+- `state`: a live, redacted snapshot of this setup, read now. It has the app version, the folders, each provider (chat host only, API key set or not set, header names only, and its models), the default model, when fetched models were last refreshed (Unix seconds, or never), each MCP server with its live state, the approvals, the limits, the skills, and whether new terminals are visible to the agent. Read it first when the answer depends on this setup. It does not list the terminals or the chats; use `list_terminals` for the terminals this chat can see, and `ui.md` for the tabs and chats UI.
 
 Rules:
 - You cannot read settings.json or the secret store, and Watt's own folders are refused to the file tools. Use `state` instead. It never contains secret values, URL paths or queries, header values, command arguments or env values.
