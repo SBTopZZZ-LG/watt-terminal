@@ -56,6 +56,7 @@ Watt is a terminal for macOS and Windows 11 where the user and an AI agent share
 - `main` is protected: never commit or push to it directly, and never bypass the ruleset. Work on a branch and open a pull request; keep the PR scoped and the branch up to date with `main`.
 - A PR merges only when the required CI checks pass (`frontend` × macOS/Windows/Ubuntu, `backend` × macOS/Windows/Ubuntu, `linux-docker (Debian bookworm)`) and every review thread is resolved.
 - Fill `.github/pull_request_template.md` with concrete, verified facts — no placeholders or assumptions — and update the description after every review round so it matches the final diff.
+- If a PR adds, renames or removes a check that runs on PRs, update the `main` ruleset's required status checks as needed (old → new) and record it in the PR template's CI section; release-only jobs must not be required PR checks.
 - Make the explicit decisions the template asks for: built-in skill updates, README/`assets/screenshot.png`, version bump, code consistency, caveats, and what was manually checked vs still unverified.
 - Wait for review, address comments, and merge only when checks are green and the description is accurate. The CI release still runs from the version bump after merge.
 

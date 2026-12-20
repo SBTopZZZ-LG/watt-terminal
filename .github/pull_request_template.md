@@ -40,6 +40,16 @@ Still needs reviewer/user manual check:
 
 -
 
+## CI and required checks
+
+<!-- CI impact on workflows, checks, and the `main` ruleset (`Protect main: PR + CI`) only — not the Verification summary above. Required contexts are the exact workflow/job `name:` values. Release-only jobs (`version`/`build`/`release`) skip on PRs and must not be added as required PR checks. Renaming/removing a required check without updating the ruleset can block merges or weaken the gate. -->
+
+- [ ] No workflow/check changes — why workflows, triggers, job names and gating logic are unaffected:
+- [ ] New workflow added — file/name; what it does and when it runs (PR / push to `main` / schedule / manual); PR-gating check? If yes: exact check name(s), and who updates/verifies the `main` ruleset. If no: why no ruleset change is needed (e.g. release-only/scheduled/informational):
+- [ ] Existing workflow changed — which file and what changed; check names added/renamed/removed (old → new) and why; `main` ruleset update needed? If yes: exact old → new contexts, and who applies/verifies. If no: why not:
+- Release jobs (`version` / `build` / `release`) affected: how, or why not:
+- Ruleset/check-name verification performed (API/GitHub settings) after any required change:
+
 ## Watt built-in skills
 
 Any change to UI labels, settings, shortcuts, tabs/chats behaviour, tools, approval/context behaviour, limitations, or agent-visible state may need `src-tauri/src/core/skills/builtin/*.md` and the `state.rs` allowlist updated; `src/lib/builtinSkill.test.ts` guards curly-quoted labels against `src/`. If not needed, state why the change is irrelevant to the agent's cheatsheet/state.
