@@ -184,7 +184,7 @@ rm -r "$HOME/Library/Application Support/dev.agentterm.app"
 
 ## Contributing
 
-Issues and pull requests are welcome. `AGENTS.md` describes the layout, the invariants worth protecting and the checks to run; it is written for coding agents but reads fine for people.
+Issues and pull requests are welcome. `main` is protected: work on a branch and open a pull request, filling in `.github/pull_request_template.md`; required CI checks must pass and review threads must be resolved before merge. Releases fire after merge when the PR bumps the version. `AGENTS.md` describes the layout, the invariants worth protecting and the checks to run; it is written for coding agents but reads fine for people.
 
 ## License
 
