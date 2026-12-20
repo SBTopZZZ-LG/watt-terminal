@@ -152,7 +152,8 @@ impl KeyPlan {
                 Key::parse(name).ok_or_else(|| {
                     format!(
                         "unknown key `{name}`: use Enter, Tab, Esc, Backspace, Delete, Space, Up, Down, Left, Right, Home, End, \
-                         PageUp, PageDown, or Ctrl-A to Ctrl-Z"
+                         PageUp, PageDown, or Ctrl-A to Ctrl-Z; keys accept only these named keys, never angle brackets, and ordinary \
+                         characters such as y go in text, not keys"
                     )
                 })
             })
@@ -351,6 +352,12 @@ mod tests {
         assert!(KeyPlan::from_args(&json!({})).unwrap_err().contains("needs text, keys, or both"));
         assert!(KeyPlan::from_args(&json!({"text": ""})).unwrap_err().contains("needs text, keys, or both"));
         assert!(KeyPlan::from_args(&json!({"keys": ["Hyper"]})).unwrap_err().contains("unknown key `Hyper`"));
+        for bad in ["y", "<y>", "<Enter>"] {
+            let err = KeyPlan::from_args(&json!({"keys": [bad]})).unwrap_err();
+            assert!(err.contains("unknown key"), "{bad}: {err}");
+            assert!(err.contains("angle brackets"), "{bad}: {err}");
+            assert!(err.contains("ordinary characters"), "{bad}: {err}");
+        }
         assert!(KeyPlan::from_args(&json!({"keys": "Enter"})).unwrap_err().contains("array of key names"));
         assert!(KeyPlan::from_args(&json!({"keys": [5]})).unwrap_err().contains("array of key names"));
         assert!(KeyPlan::from_args(&json!({"text": 5, "keys": ["Enter"]})).unwrap_err().contains("must be a string"));

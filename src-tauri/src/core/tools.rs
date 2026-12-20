@@ -1398,14 +1398,16 @@ pub fn schemas() -> Vec<ToolSchema> {
                  when the program asks for one the call is refused, and the user types it. text is typed literally, up to 4096 \
                  bytes, with no control characters (use keys for Enter, Tab or Esc). keys are named keys sent in order: Enter, \
                  Tab, Esc, Backspace, Delete, Space, Up, Down, Left, Right, Home, End, PageUp, PageDown, or Ctrl-A to Ctrl-Z, up \
-                 to 64 per call. The text is sent first, then the keys. The result shows the screen after the keys, or the \
+                 to 64 per call. Ordinary characters such as y, n or q go in text, never in keys; keys accepts only these \
+                 named keys, and key names are never wrapped in angle brackets (`<Enter>` or `<y>` is not a key). The text is \
+                 sent first, then the keys. The result shows the screen after the keys, or the \
                  finished command. The user approves the first call for each command, and a shell the app did not integrate \
                  asks for every Enter.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Literal text to type. No control characters."},
-                    "keys": {"type": "array", "items": {"type": "string"}, "description": "Named keys, in order."},
+                    "text": {"type": "string", "description": "Literal text to type. Ordinary characters such as y, n or q go here. No control characters."},
+                    "keys": {"type": "array", "items": {"type": "string"}, "description": "Named keys, in order (Enter, Tab, Ctrl-C, ...). No ordinary characters or angle brackets."},
                     "id": {"type": "integer", "minimum": 1, "description": "The record_id of the command, if you want to be sure it is the one running."},
                     "summary": {"type": "string", "minLength": 1, "maxLength": 120, "description": "A caption of at most 10 words describing what the command does, for the user; not a repeat of the command."},
                     "terminal": terminal_arg(),
