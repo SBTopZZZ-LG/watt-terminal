@@ -452,18 +452,16 @@ impl Session {
             Ok(nonce) => nonce,
             Err(e) => return self.abort(format!("no random bytes for the nonce: {e}"), family, true),
         };
-        // Only a local nested shell (see Core::next_level_is_local) learns the shim dir, so agent commands there
-        // can be kept out of its history. A remote shell gets no path and stays uncovered.
-        let agent_dir = if self.shared.lock().next_level_is_local() {
-            Some(self.shim_dir.as_path())
-        } else {
-            None
-        };
+        // One local/remote snapshot (see Core::expect_level_and_local) decides both the pending level and whether
+        // the blob carries the shim dir: only a local nested shell learns it, so agent commands there can be kept
+        // out of its history. A remote shell gets no path and stays uncovered. Expecting first means a blob_lines
+        // error must abort, which cancels the pending level.
+        let (key, local) = self.shared.lock().expect_level_and_local(&nonce, label);
+        let agent_dir = if local { Some(self.shim_dir.as_path()) } else { None };
         let lines = match inject::blob_lines(&nonce, &sh, agent_dir) {
             Ok(lines) => lines,
             Err(e) => return self.abort(e.to_string(), family, true),
         };
-        let key = self.shared.lock().expect_level(&nonce, label);
         // The Levels event carries the new nonce. It must reach the listener before any blob byte goes out.
         self.shared.flush();
         for line in &lines {

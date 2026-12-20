@@ -108,7 +108,9 @@ _at_exit() {
 }
 
 # Re-wrap EXIT if a user/plugin changed or removed our trap since the last prompt, preserving the new trap.
+# Remote shell (no local marker path): never touch EXIT, so the user's trap stays exactly as it was.
 _at_rewrap_exit() {
+  [[ -n ${_at_agent_file-} ]] || return 0
   local t
   t=$(trap -p EXIT 2>/dev/null)
   [[ $t == *"_at_exit"* ]] && return 0
@@ -168,8 +170,12 @@ _at_install() {
   _at_ran=0
   _at_agent_dir=${_watt_inject_agent_dir-}
   if [[ -n $_at_agent_dir ]]; then _at_agent_file="$_at_agent_dir/.watt-agent-$_at_nonce"; else _at_agent_file=''; fi
-  _at_parse_exit_trap
-  trap '_at_exit' EXIT
+  # Only a local shell needs the EXIT wrapper (to consume the marker before bash saves history on exit); a remote
+  # shell keeps its user EXIT trap untouched: no capture, no eval, no re-wrap.
+  if [[ -n $_at_agent_file ]]; then
+    _at_parse_exit_trap
+    trap '_at_exit' EXIT
+  fi
   # $((...)) side effect is evaluated in the PARENT (parameter expansion, not $(...)); $(_at_e) is the subshell part.
   PS0='${_at_ran:$((_at_ran=1)):0}$(_at_e)$_at_pC'
   if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then

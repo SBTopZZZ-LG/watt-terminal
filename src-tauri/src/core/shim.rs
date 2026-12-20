@@ -73,8 +73,16 @@ pub fn marker_path(dir: &Path, nonce: &str) -> PathBuf {
 pub fn write_marker(dir: &Path, nonce: &str, text: &str) -> io::Result<()> {
     let path = marker_path(dir, nonce);
     let content = format!("{nonce}\n{text}");
-    let mut f = marker_file(&path)?;
-    f.write_all(content.as_bytes())
+    let written = {
+        let mut f = marker_file(&path)?;
+        f.write_all(content.as_bytes())
+    };
+    if let Err(e) = written {
+        // No (partial) prefix marker may survive a failed write: the shell hooks would read a truncated command.
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -128,6 +136,23 @@ mod tests {
         // Clearing a marker that does not exist yet leaves an empty file.
         clear_marker(&dir, "ffffffffffffffffffffffffffffffff").unwrap();
         assert_eq!(fs::read_to_string(marker_path(&dir, "ffffffffffffffffffffffffffffffff")).unwrap(), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_write_failure_removes_partial_marker() {
+        use std::os::unix::fs::symlink;
+        if !Path::new("/dev/full").exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("watt-shim-marker-writefail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let nonce = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        symlink("/dev/full", marker_path(&dir, nonce)).unwrap();
+        assert!(write_marker(&dir, nonce, "echo hi").is_err());
+        assert!(!marker_path(&dir, nonce).exists(), "partial marker must not survive a failed write");
         let _ = fs::remove_dir_all(&dir);
     }
 

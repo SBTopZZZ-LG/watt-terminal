@@ -1001,6 +1001,12 @@ impl Core {
     /// Registers a level the app expects to start. Its shell must send a Hello that carries `nonce`, and that Hello pushes
     /// the level. One at a time: a new call replaces the pending level, and the replaced nonce is retired. Returns the key.
     pub fn expect_level(&mut self, nonce: &str, label: &str) -> u64 {
+        self.expect_level_and_local(nonce, label).0
+    }
+
+    /// Like `expect_level`, but also returns the single `next_level_is_local()` snapshot stored on the pending
+    /// level, so the caller builds the blob for that same local/remote decision without a second lock read.
+    pub fn expect_level_and_local(&mut self, nonce: &str, label: &str) -> (u64, bool) {
         self.prune_pending();
         if let Some(old) = self.pending_level.take() {
             self.scanner.retire_nonce(old.key);
@@ -1011,7 +1017,7 @@ impl Core {
         let local = self.next_level_is_local();
         self.pending_level = Some(PendingLevel { key, label, since: Instant::now(), nonce: nonce.to_string(), local });
         self.levels_changed();
-        key
+        (key, local)
     }
 
     /// True when a level started now would run on this machine with the session shim dir visible: the level on top
