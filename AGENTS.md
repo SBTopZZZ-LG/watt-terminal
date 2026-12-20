@@ -8,7 +8,7 @@ Watt is a terminal for macOS and Windows 11 where the user and an AI agent share
 - Backend (from `src-tauri/`, with `cargo` on PATH): `cargo check` for quick feedback, `cargo clippy` (kept warning-free), `cargo test`. The integration tests in `src-tauri/tests/` spawn real `zsh -l` sessions one at a time and take minutes; run them once at the end, not in a loop. Some are `#[ignore]`d on purpose (ssh needs Docker, one needs the real Keychain).
 - Run the app: `npm run tauri dev`. Build and install the macOS app: `npm run app:release -- --open` (`scripts/`, README). `app:build` runs `tsc` and `vitest` first (`--no-checks` skips them, `--full` adds clippy and cargo test).
 - `scripts/*.sh` are written for macOS's bash 3.2. `bash scripts/test-app-scripts.sh` tests them with fake bundles (needs macOS tools (`hdiutil`, `codesign`), never launches the app) and `bash scripts/test-release-notes.sh` tests `scripts/release-notes.sh`.
-- Release (CI only, push to main): the `version` job runs after frontend/backend/linux-docker; `package.json` is the version source (`tauri.conf.json` and `Cargo.toml` must match) and an existing `v<version>` tag skips the build. Otherwise macOS universal app+dmg and Windows NSIS are built on runners (`tauri-action@v1`, workflow artifacts only, no updater), then `release` (contents: write) downloads the artifacts, writes notes with `scripts/release-notes.sh <tag> <version>`, tags, and creates the GitHub Release with the dmg/exe/msi files.
+- Release (CI only, merge/push to main): a PR that should ship bumps the version in that PR, keeping `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and README's `Current version` in sync; the release runs on merge/push to `main` after the PR merges. The `version` job runs after frontend/backend/linux-docker; `package.json` is the version source (the other three must match) and an existing `v<version>` tag skips the build. Otherwise macOS universal app+dmg and Windows NSIS are built on runners (`tauri-action@v1`, workflow artifacts only, no updater), then `release` (contents: write) downloads the artifacts, writes notes with `scripts/release-notes.sh <tag> <version>`, tags, and creates the GitHub Release with the dmg/exe/msi files.
 - Rust edition 2024. Tauri crates and the `@tauri-apps/*` packages are pinned; bump them together. No formatter or linter config exists beyond strict `tsconfig` (`noUnused*`): match the surrounding style.
 
 ## Map
@@ -50,6 +50,14 @@ Watt is a terminal for macOS and Windows 11 where the user and an AI agent share
 - Prefer whole-pixel sizes: fractional heights on Retina round into phantom scrollbars. Keep overflow hidden until content really overflows.
 - Colours come from the tokens under `[data-theme="blueprint"]` in `App.css`. Animate only `transform`, `opacity` or `background-position`, and honour `prefers-reduced-motion`.
 - Look at screenshots of the extreme sizes before trusting geometry assertions.
+
+## Branches and pull requests
+
+- `main` is protected: never commit or push to it directly, and never bypass the ruleset. Work on a branch and open a pull request; keep the PR scoped and the branch up to date with `main`.
+- A PR merges only when the required CI checks pass (`frontend` × macOS/Windows/Ubuntu, `backend` × macOS/Windows/Ubuntu, `linux-docker (Debian bookworm)`) and every review thread is resolved.
+- Fill `.github/pull_request_template.md` with concrete, verified facts — no placeholders or assumptions — and update the description after every review round so it matches the final diff.
+- Make the explicit decisions the template asks for: built-in skill updates, README/`assets/screenshot.png`, version bump, code consistency, caveats, and what was manually checked vs still unverified.
+- Wait for review, address comments, and merge only when checks are green and the description is accurate. The CI release still runs from the version bump after merge.
 
 ## Working practices
 
