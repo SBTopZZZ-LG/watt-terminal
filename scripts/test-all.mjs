@@ -3,6 +3,7 @@
 // --only=<id,...> runs only those steps. Step ids: tsc, test, build, clippy, cargo-test, docker-build, docker-test.
 // Every step runs even after a failure. Exit code is 1 if any step failed. No dependencies.
 import { spawn } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -10,6 +11,21 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const srcTauri = join(root, 'src-tauri');
 const dockerContext = join(root, 'ci', 'linux');
 const dockerImage = 'watt-ci-linux:bookworm';
+// CI can persist these directories across fresh runners; local runs retain named volumes.
+const cacheDir = process.env.WATT_CI_CACHE_DIR ? resolve(process.env.WATT_CI_CACHE_DIR) : null;
+if (cacheDir) {
+  mkdirSync(join(cacheDir, 'registry'), { recursive: true });
+  mkdirSync(join(cacheDir, 'target'), { recursive: true });
+}
+const dockerCacheMounts = cacheDir
+  ? [
+      `type=bind,source=${join(cacheDir, 'registry')},target=/usr/local/cargo/registry`,
+      `type=bind,source=${join(cacheDir, 'target')},target=/target`,
+    ]
+  : [
+      'type=volume,source=watt-ci-cargo,target=/usr/local/cargo/registry',
+      'type=volume,source=watt-ci-target,target=/target',
+    ];
 
 const usage = 'Usage: node scripts/test-all.mjs [--docker] [--only=<step,...>]';
 const args = process.argv.slice(2);
@@ -27,7 +43,7 @@ if (unknownArgs.length > 0) {
 }
 
 // Inside the container: copy the repo (minus .git, node_modules and the host target dir) to /work, then run the
-// Rust checks there. The target dir is the named volume at /target (CARGO_TARGET_DIR). dist/ comes from the host build.
+// Rust checks there. /target is a named volume locally or a cached bind mount in CI. dist/ comes from the host build.
 const dockerRustScript = [
   'set -eu',
   'test -f /src/dist/index.html || { echo "dist/ missing: run npm run build first" >&2; exit 1; }',
@@ -62,8 +78,9 @@ const dockerSteps = [
     args: [
       'run', '--rm',
       '--mount', `type=bind,source=${root},target=/src,readonly`,
-      '--mount', 'type=volume,source=watt-ci-cargo,target=/usr/local/cargo/registry',
-      '--mount', 'type=volume,source=watt-ci-target,target=/target',
+      '--mount', dockerCacheMounts[0],
+      '--mount', dockerCacheMounts[1],
+      ...(cacheDir ? ['--env', 'CARGO_INCREMENTAL=0'] : []),
       dockerImage, 'bash', '-c', dockerRustScript,
     ],
     cwd: root,
