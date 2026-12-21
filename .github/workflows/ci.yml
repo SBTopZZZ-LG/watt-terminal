@@ -168,11 +168,13 @@ jobs:
             ${{ runner.temp }}/watt-ci-cache/target
           key: watt-docker-v2-${{ runner.arch }}-${{ steps.docker-cache-period.outputs.week }}-${{ steps.docker-rust.outputs.hash }}-${{ hashFiles('ci/linux/Dockerfile', 'src-tauri/Cargo.lock') }}
 
-      # The container's tester and the runner have different UIDs. These are disposable CI directories.
+      # Restored files belong to the runner, but Cargo needs the container user to own them.
       - name: Prepare container cache permissions
         run: |
           mkdir -p "$RUNNER_TEMP/watt-ci-cache/registry" "$RUNNER_TEMP/watt-ci-cache/target"
-          chmod -R a+rwX "$RUNNER_TEMP/watt-ci-cache"
+          uid=$(docker run --rm watt-ci-linux:bookworm id -u)
+          gid=$(docker run --rm watt-ci-linux:bookworm id -g)
+          sudo chown -R "$uid:$gid" "$RUNNER_TEMP/watt-ci-cache"
 
       - name: Docker clippy and cargo test
         env:
