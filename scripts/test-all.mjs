@@ -80,6 +80,7 @@ const dockerSteps = [
       '--mount', `type=bind,source=${root},target=/src,readonly`,
       '--mount', dockerCacheMounts[0],
       '--mount', dockerCacheMounts[1],
+      ...(cacheDir ? ['--env', 'CARGO_INCREMENTAL=0'] : []),
       dockerImage, 'bash', '-c', dockerRustScript,
     ],
     cwd: root,

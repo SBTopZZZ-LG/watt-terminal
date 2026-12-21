@@ -166,8 +166,7 @@ jobs:
           path: |
             ${{ runner.temp }}/watt-ci-cache/registry
             ${{ runner.temp }}/watt-ci-cache/target
-            !${{ runner.temp }}/watt-ci-cache/target/debug/incremental
-          key: watt-docker-v1-${{ runner.arch }}-${{ steps.docker-cache-period.outputs.week }}-${{ steps.docker-rust.outputs.hash }}-${{ hashFiles('ci/linux/Dockerfile', 'src-tauri/Cargo.lock') }}
+          key: watt-docker-v2-${{ runner.arch }}-${{ steps.docker-cache-period.outputs.week }}-${{ steps.docker-rust.outputs.hash }}-${{ hashFiles('ci/linux/Dockerfile', 'src-tauri/Cargo.lock') }}
 
       # The container's tester and the runner have different UIDs. These are disposable CI directories.
       - name: Prepare container cache permissions
@@ -179,6 +178,10 @@ jobs:
         env:
           WATT_CI_CACHE_DIR: ${{ runner.temp }}/watt-ci-cache
         run: node scripts/test-all.mjs --docker --only=docker-test
+
+      # Cargo creates private lock files as the container user; the runner must read them to save the cache.
+      - name: Make Cargo cache readable
+        run: sudo chmod -R a+rX "$RUNNER_TEMP/watt-ci-cache"
 
   # Release pipeline. Runs only on pushes to main, after all checks pass.
   # package.json is the version source; tauri.conf.json and Cargo.toml must match.
