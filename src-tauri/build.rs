@@ -1,3 +1,4 @@
+// Temporary CI cache source-invalidation probe.
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
