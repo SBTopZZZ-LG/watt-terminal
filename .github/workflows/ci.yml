@@ -140,8 +140,45 @@ jobs:
 
       - run: npm run build
 
-      - name: Docker image build, clippy and cargo test
-        run: node scripts/test-all.mjs --docker --only=docker-build,docker-test
+      # Refresh the floating Debian packages and Rust stable toolchain weekly.
+      - name: Cache period
+        id: docker-cache-period
+        run: echo "week=$(date -u +%G%V)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Debian test image
+        uses: docker/build-push-action@v6
+        with:
+          context: ci/linux
+          load: true
+          tags: watt-ci-linux:bookworm
+          cache-from: type=gha,scope=watt-bookworm-${{ steps.docker-cache-period.outputs.week }}
+          cache-to: type=gha,scope=watt-bookworm-${{ steps.docker-cache-period.outputs.week }},mode=max,ignore-error=true
+
+      - name: Identify Rust toolchain
+        id: docker-rust
+        run: echo "hash=$(docker run --rm watt-ci-linux:bookworm rustc -vV | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore container Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/watt-ci-cache/registry
+            ${{ runner.temp }}/watt-ci-cache/target
+            !${{ runner.temp }}/watt-ci-cache/target/debug/incremental
+          key: watt-docker-v1-${{ runner.arch }}-${{ steps.docker-cache-period.outputs.week }}-${{ steps.docker-rust.outputs.hash }}-${{ hashFiles('ci/linux/Dockerfile', 'src-tauri/Cargo.lock') }}
+
+      # The container's tester and the runner have different UIDs. These are disposable CI directories.
+      - name: Prepare container cache permissions
+        run: |
+          mkdir -p "$RUNNER_TEMP/watt-ci-cache/registry" "$RUNNER_TEMP/watt-ci-cache/target"
+          chmod -R a+rwX "$RUNNER_TEMP/watt-ci-cache"
+
+      - name: Docker clippy and cargo test
+        env:
+          WATT_CI_CACHE_DIR: ${{ runner.temp }}/watt-ci-cache
+        run: node scripts/test-all.mjs --docker --only=docker-test
 
   # Release pipeline. Runs only on pushes to main, after all checks pass.
   # package.json is the version source; tauri.conf.json and Cargo.toml must match.
