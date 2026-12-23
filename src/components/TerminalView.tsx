@@ -7,6 +7,7 @@ import { copyText, readClipboardText } from '../lib/clipboard';
 import { createOverflowGuard } from '../lib/gridFit';
 import { reportError } from '../lib/tabManager';
 import type { InputState } from '../lib/types';
+import { trackAlternateScreen } from '../lib/alternateScreen';
 
 /** Copies the selection, then clears it, so a later Ctrl+C interrupts again. Nothing happens without a selection. */
 function copySelection(term: Terminal): void {
@@ -66,7 +67,7 @@ interface Props {
   keysToPty: boolean;
   /** The effective input state (alt screen and exit included). Decides which keys are rewritten. */
   inputState: InputState;
-  onInput: (data: string) => void;
+  onInput: (id: string, data: string) => void;
   onAltChange: (active: boolean) => void;
 }
 
@@ -91,7 +92,6 @@ export function TerminalView({ controller, active, keysToPty, inputState, onInpu
     // The terminal has the keyboard from the start; the agent bar takes it only on its hotkey.
     if (latest.current.active) {
       term.focus();
-      latest.current.onAltChange(term.buffer.active.type === 'alternate');
     }
 
     // Rewrites Option+Arrow, Cmd+Arrow, Cmd+Backspace and Shift+Enter (see keymap.ts). A mapped key goes to the PTY
@@ -121,15 +121,9 @@ export function TerminalView({ controller, active, keysToPty, inputState, onInpu
     });
 
     const dataSub = term.onData((data) => {
-      if (latest.current.active) {
-        latest.current.onInput(data);
-      }
+      latest.current.onInput(controller.id, data);
     });
-    const bufferSub = term.buffer.onBufferChange((buf) => {
-      if (latest.current.active) {
-        latest.current.onAltChange(buf.type === 'alternate');
-      }
-    });
+    const bufferSub = trackAlternateScreen(term.buffer, (active) => latest.current.onAltChange(active));
 
     // Fits are triggered by the host and the grid resizing, by window resizes, by devicePixelRatio changes and by font
     // loads. The grid can change size with the host unchanged (DPR, font metrics), so the grid is observed too.
