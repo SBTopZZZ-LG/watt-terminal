@@ -14,6 +14,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 // owner-change clear is under test; only the store notify mattered before.
 vi.mock('./tab', () => ({
   TabController: class {
+    dispose() {}
     snapshot: { owner: string | null; signal: unknown } = { owner: null, signal: null };
     getSnapshot() {
       return this.snapshot;
@@ -45,6 +46,48 @@ describe('TabManager chat channels', () => {
   beforeEach(() => {
     invoke.mockReset();
     invoke.mockImplementation(async () => undefined);
+  });
+
+  it('reserves closing tabs so concurrent closes cannot remove the last tab', async () => {
+    const manager = new TabManager();
+    manager.ensure('t1');
+    manager.ensure('t2');
+    let finish!: () => void;
+    invoke.mockImplementation(async (cmd) => {
+      if (cmd === 'close_session') await new Promise<void>((resolve) => { finish = resolve; });
+      return cmd === 'list_tabs' ? [] : undefined;
+    });
+    const first = manager.close('t1');
+    await expect(manager.close('t1')).resolves.toBe(false);
+    await expect(manager.close('t2')).resolves.toBe(false);
+    finish();
+    await expect(first).resolves.toBe(true);
+    expect(manager.get('t2')).toBeDefined();
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'close_session')).toHaveLength(1);
+  });
+
+  it('releases a close reservation when the backend refuses', async () => {
+    const manager = new TabManager();
+    manager.ensure('t1');
+    manager.ensure('t2');
+    invoke.mockImplementationOnce(async () => { throw 'close refused'; });
+    await expect(manager.close('t1')).resolves.toBe(false);
+    invoke.mockImplementation(async (cmd) => cmd === 'list_tabs' ? [] : undefined);
+    await expect(manager.close('t2')).resolves.toBe(true);
+    expect(manager.get('t1')).toBeDefined();
+  });
+
+  it('ignores an older ownership response arriving after a newer refresh', async () => {
+    const manager = new TabManager();
+    manager.ensure('t1');
+    let finish!: (value: unknown) => void;
+    invoke.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    invoke.mockImplementationOnce(async () => [{ id: 't1', owner: 'new' }]);
+    const first = manager.refresh();
+    await manager.refresh();
+    finish([{ id: 't1', owner: 'old' }]);
+    await first;
+    expect(manager.get('t1')?.getSnapshot().owner).toBe('new');
   });
 
   it('attaches a chat once, and reuses the attach for later calls', async () => {

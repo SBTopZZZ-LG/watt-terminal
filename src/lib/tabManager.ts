@@ -27,6 +27,8 @@ export interface TabsSnapshot {
 
 export class TabManager {
   private tabs = new Map<string, TabController>();
+  private readonly closing = new Set<string>();
+  private refreshSequence = 0;
   /** The number each tab was shown with when it was created ("Terminal N"). Never renumbered. */
   private ordinals = new Map<string, number>();
   private activeId: string | null = null;
@@ -247,14 +249,17 @@ export class TabManager {
    * active one closes, its neighbour takes over. Resolves true when it closed.
    */
   async close(id: string): Promise<boolean> {
-    if (this.tabs.size <= 1 || !this.tabs.has(id)) {
+    if (this.closing.has(id) || this.tabs.size - this.closing.size <= 1 || !this.tabs.has(id)) {
       return false;
     }
+    this.closing.add(id);
     try {
       await api.closeSession(id);
     } catch (e) {
       this.reportError(e);
       return false;
+    } finally {
+      this.closing.delete(id);
     }
     this.drop(id);
     void this.refresh().catch((e: unknown) => this.reportError(e));
@@ -263,7 +268,11 @@ export class TabManager {
 
   /** Reads list_tabs again and sets each known terminal's owner. Call after a create, a close or an assignment. */
   async refresh(): Promise<void> {
-    this.applyOwners(await api.listTabs());
+    const sequence = ++this.refreshSequence;
+    const infos = await api.listTabs();
+    if (sequence === this.refreshSequence) {
+      this.applyOwners(infos);
+    }
   }
 
   /**

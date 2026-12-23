@@ -19,6 +19,7 @@ import {
 import type { ModelChoice } from './lib/commands';
 import { effectiveVariants } from './lib/settingsForm';
 import { reportError, tabs } from './lib/tabManager';
+import { routeTerminalInput } from './lib/terminalInput';
 import type { Incoming } from './lib/tabManager';
 import { ActiveTabContext } from './lib/activeTab';
 import { ActiveChatContext } from './lib/activeChat';
@@ -1096,7 +1097,10 @@ export default function App() {
           return;
         case 'clear':
           // Clears the scrollback locally; at the prompt Ctrl-L goes through the same route as typed keys (see clear.ts).
-          tabs.active?.clear(effectiveRef.current, handleTerminalInput);
+          tabs.active?.clear(effectiveRef.current, (data) => {
+            const id = tabs.active?.id;
+            if (id !== undefined) handleTerminalInput(id, data);
+          });
           return;
         case 'zoom-in':
           tabs.zoomFont('in');
@@ -1171,10 +1175,9 @@ export default function App() {
     };
   }, [settingsKind, refreshSettingsState]);
 
-  // Only the active terminal calls this (see TerminalView), so the keys go to the one on screen.
-  const handleTerminalInput = useCallback((data: string) => {
-    const id = tabs.active?.id;
-    if (id !== undefined && routeRef.current.keys === 'pty') {
+  // Replies also come from hidden tabs and while the agent holds keyboard control.
+  const handleTerminalInput = useCallback((id: string, data: string) => {
+    if (routeTerminalInput(data, id === tabs.active?.id, routeRef.current.keys === 'pty')) {
       api.writeUser(id, data).catch(reportError);
     }
   }, []);
@@ -2652,7 +2655,7 @@ export default function App() {
       <Tooltip />
       <ContextMenu
         terminal={{ state: effective, agentBusy: busy || sideBusy, pasteRoutesToPty: keyRoute.keys === 'pty' }}
-        onClearTerminal={() => tab.clear(effectiveRef.current, handleTerminalInput)}
+        onClearTerminal={() => tab.clear(effectiveRef.current, (data) => handleTerminalInput(tab.id, data))}
         onFindTerminal={openTerminalFind}
         onFindChat={openChatFind}
         chatId={chatId}
