@@ -122,7 +122,7 @@ impl Shell {
     }
 
     /// The handshake with `agent_dir` carried in the blob (a local shell): the shell then suppresses the exact
-    /// marker-armed command from its history.
+    /// marker-armed command from its history. Returns once the shell has drawn its first prompt.
     fn integrate_with_agent_dir(&mut self, sh: &str, agent_dir: Option<&Path>) {
         assert!(self.wait_output(PROMPT_WAIT, |b| !b.is_empty()), "no prompt from {sh}");
         self.send("\x03");
@@ -147,6 +147,15 @@ impl Shell {
                 matches!(e, Event::Hello { sh: Some(s), .. } if *s == want_sh) && *l == Some(1)
             })),
             "no Hello from {sh}; output: {}",
+            self.dump()
+        );
+        // Hello is printed from inside the blob's eval, before that loader line reaches its prompt. The prompt's own
+        // PROMPT_COMMAND/precmd run then and consume any agent-history marker (bash `_at_consume_agent`, zsh
+        // `_watt_precmd` clear). Return only once the first prompt is drawn, so callers arm the marker with the shell
+        // idle at a prompt, which is when the app arms it too (InputState::Prompt).
+        assert!(
+            self.wait_events(PROMPT_WAIT, |evs| evs.iter().any(|(e, l)| matches!(e, Event::PromptStart) && *l == Some(1))),
+            "no prompt after Hello from {sh}; output: {}",
             self.dump()
         );
     }
