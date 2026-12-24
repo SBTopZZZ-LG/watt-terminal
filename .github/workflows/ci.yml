@@ -276,6 +276,10 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+          # docker/build-push-action (linux-docker job) uploads a .dockerbuild build-record
+          # artifact that is a gzipped OCI tar, not a zip; download-artifact fails trying
+          # to extract it when downloading all artifacts.
+          pattern: "!*.dockerbuild"
 
       - name: Release notes
         run: bash scripts/release-notes.sh "${{ needs.version.outputs.tag }}" "${{ needs.version.outputs.version }}" > release-notes.md
