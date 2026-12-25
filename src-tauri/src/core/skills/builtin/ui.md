@@ -3,6 +3,7 @@
 Text in curly quotes is exact UI text. Keyboard shortcuts are for Windows and Linux; on macOS use Cmd for Ctrl.
 
 ## Where things are
+- Window bar: “Minimize”, “Maximize” or “Restore”, and “Close window” control the Watt window; drag the bar to move it and drag an edge to resize it.
 - Settings: the “AI settings” dialog. Open it with Ctrl+, (Cmd+, on macOS), the gear button at the end of the status strip (it is labelled “AI settings”), or `/model` with no argument. Its tabs are “Models”, “Approvals”, “MCP”, “Skills”, “Limits”, “Terminal” and “About”.
 - Status strip: shows the provider and the model. It has the “Integrate this shell” button when the shell in front is not integrated yet.
 - Message box: “Message the agent”. Files are attached with the “Attach files” button.

@@ -6,6 +6,7 @@ import "@fontsource/ibm-plex-mono/latin-600.css";
 import App from "./App";
 import { ErrorBoundary, installCrashLogging } from "./components/ErrorBoundary";
 import { ImageViewerProvider } from "./components/ImageViewer";
+import { WindowFrame } from "./components/WindowFrame";
 import { installDropGuard } from "./lib/dropGuard";
 import { installWebviewGuards } from "./lib/webviewGuards";
 
@@ -19,10 +20,12 @@ installCrashLogging(window);
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ImageViewerProvider>
-      {/* A render error below here shows the fallback in ErrorBoundary.tsx instead of a blank window. */}
-      <ErrorBoundary>
-        <App />
-      </ErrorBoundary>
+      <WindowFrame>
+        {/* A render error below here shows the fallback in ErrorBoundary.tsx instead of a blank window. */}
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
+      </WindowFrame>
     </ImageViewerProvider>
   </React.StrictMode>,
 );
