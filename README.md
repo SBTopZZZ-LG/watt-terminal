@@ -28,6 +28,7 @@ An experimental terminal for macOS and Windows 11 where you and an AI agent shar
 - **Redo on exit.** If a command the agent is working with exits while the agent is replying, the unsent reply is dropped and the agent is asked again, knowing the command finished (at most three redos a turn).
 - **Conversations are saved.** Browse past conversations in the history view and pick one back up.
 - **Terminal comforts.** Find (Cmd+F for the chat or the terminal, Cmd+Shift+F for the terminal), clear (Cmd+K), font zoom, a colour stripe per command showing its exit status, and a border that pulses while the agent works.
+- **Window controls.** Drag the Watt bar to move the window, double-click it to maximize or restore, and drag an edge or corner to resize. The bar has minimize, maximize/restore and close buttons.
 
 ## Getting started
 

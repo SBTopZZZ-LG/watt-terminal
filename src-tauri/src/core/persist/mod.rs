@@ -55,6 +55,37 @@ impl Persist {
     }
 }
 
+/// Why a persistence operation failed. Messages never include stored message content or secret values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistError {
+    /// The request is not acceptable: a bad id, title or patch value. Nothing was written.
+    Invalid(String),
+    /// The conversation does not exist.
+    NotFound(String),
+    /// A stored file cannot be read or used. The file is left as it was.
+    Corrupt(String),
+    /// Reading or writing failed.
+    Io(String),
+}
+
+impl fmt::Display for PersistError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PersistError::Invalid(msg) => write!(f, "invalid request: {msg}"),
+            PersistError::NotFound(msg) => write!(f, "not found: {msg}"),
+            PersistError::Corrupt(msg) => write!(f, "stored data is unusable: {msg}"),
+            PersistError::Io(msg) => write!(f, "storage error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PersistError {}
+
+/// Seconds since the Unix epoch. For the callers that run the app; the tests pass their own times.
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,35 +134,4 @@ mod tests {
         p.forget_last().unwrap();
         assert_eq!(p.ui.load().unwrap().last_conversation_id, None);
     }
-}
-
-/// Why a persistence operation failed. Messages never include stored message content or secret values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PersistError {
-    /// The request is not acceptable: a bad id, title or patch value. Nothing was written.
-    Invalid(String),
-    /// The conversation does not exist.
-    NotFound(String),
-    /// A stored file cannot be read or used. The file is left as it was.
-    Corrupt(String),
-    /// Reading or writing failed.
-    Io(String),
-}
-
-impl fmt::Display for PersistError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PersistError::Invalid(msg) => write!(f, "invalid request: {msg}"),
-            PersistError::NotFound(msg) => write!(f, "not found: {msg}"),
-            PersistError::Corrupt(msg) => write!(f, "stored data is unusable: {msg}"),
-            PersistError::Io(msg) => write!(f, "storage error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for PersistError {}
-
-/// Seconds since the Unix epoch. For the callers that run the app; the tests pass their own times.
-pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
