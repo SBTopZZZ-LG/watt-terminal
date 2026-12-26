@@ -354,7 +354,7 @@ export function Transcript({
 export function JumpToLatest({ busy, onClick }: { busy: boolean; onClick: (e: MouseEvent<HTMLButtonElement>) => void }) {
   const label = busy ? 'Follow the agent (resume auto-scroll)' : 'Scroll to bottom';
   return (
-    <button type="button" className="jump-to-latest" aria-label={label} title={label} onClick={onClick}>
+    <button type="button" className="jump-to-latest" aria-label={label} data-tip={label} onClick={onClick}>
       <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
         <path d="M8 2.5v8.5" />
         <path d="M4.5 7.5L8 11l3.5-3.5" />
@@ -457,11 +457,11 @@ function MessageAttachments({ items }: { items: UserAttachment[] }) {
         const name = safeText(a.name);
         const open = a.kind === 'image' && (a.thumb !== undefined || a.sha256 !== undefined) ? () => openImage({ name, thumb: a.thumb, sha256: a.sha256, mime: a.mime, chat }) : null;
         if (a.kind === 'image' && a.thumb !== undefined) {
-          const thumb = <img className="msg-attach-thumb" src={a.thumb} alt={name} title={name} draggable={false} />;
+          const thumb = <img className="msg-attach-thumb" src={a.thumb} alt={name} data-tip={name} draggable={false} />;
           return (
             <div key={i} className="msg-attach is-image">
               {open !== null ? (
-                <button type="button" className="msg-attach-open" aria-label={`View ${name}`} onClick={open}>
+                <button type="button" className="msg-attach-open" aria-label={`View ${name}`} data-tip={name} onClick={open}>
                   {thumb}
                 </button>
               ) : (
@@ -896,7 +896,7 @@ function CopyMarkdownButton({ text }: { text: string }) {
         type="button"
         className={`copy-md${copied ? ' copied' : ''}`}
         onClick={onClick}
-        title="Copy as Markdown"
+        data-tip="Copy as Markdown"
         aria-label="Copy as Markdown"
       >
         {copied ? <CheckIcon /> : <CopyIcon />}
@@ -931,7 +931,7 @@ function HistoryButton({ pressed, onClick }: { pressed: boolean; onClick: () => 
       className="history-button"
       aria-label="Conversation history"
       aria-pressed={pressed}
-      title="Conversation history"
+      data-tip="Conversation history"
       onClick={onClick}
     >
       <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true">
@@ -957,7 +957,7 @@ function DockButtons({ dock, onDock }: { dock: Dock; onDock: (dock: Dock) => voi
           className="dock-button"
           aria-label={`Dock ${d}`}
           aria-pressed={d === dock}
-          title={`Dock ${d}`}
+          data-tip={`Dock ${d}`}
           onClick={() => onDock(d)}
         >
           <DockIcon dock={d} />

@@ -92,11 +92,11 @@ function hasClass(node: TipNode, name: string): boolean {
 
 /**
  * The tip for a hovered or focused element: the nearest ancestor (or the element itself) with data-tip. A data-tip-clip
- * tip is skipped unless `clipped` says its element is cut off, so the next tip up applies instead. Nothing shows for
- * typing targets (input, textarea) or anything inside the terminal (.xterm), and nothing for an empty tip.
+ * tip is skipped unless `clipped` says its element is cut off, so the next tip up applies instead. Typing targets need
+ * their own explicit tip; they never inherit a surrounding one. Nothing shows inside the terminal or for an empty tip.
  */
 export function resolveTip<T extends TipNode>(el: T, clipped: (node: T) => boolean): ResolvedTip<T> | null {
-  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+  if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.getAttribute('data-tip') === null) {
     return null;
   }
   for (let node: TipNode | null = el; node !== null; node = node.parentElement) {
@@ -119,6 +119,18 @@ export function resolveTip<T extends TipNode>(el: T, clipped: (node: T) => boole
     return { anchor: node as T, text: capText(raw), requireClip };
   }
   return null;
+}
+
+/** Add the tooltip description without hiding descriptions already attached to the control. */
+export function withTipDescription(existing: string | null, tipId: string): string {
+  const descriptions = (existing ?? '').split(/\s+/).filter(Boolean);
+  if (!descriptions.includes(tipId)) descriptions.push(tipId);
+  return descriptions.join(' ');
+}
+
+/** Escape dismisses any tip; typing also dismisses a tip anchored to an editable field. */
+export function dismissTipForKey(key: string, tagName?: string): boolean {
+  return key === 'Escape' || tagName === 'INPUT' || tagName === 'TEXTAREA';
 }
 
 /** Caps a tip's text at TIP_MAX_CHARS characters (code points), marking the cut with an ellipsis. */

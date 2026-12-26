@@ -1481,9 +1481,10 @@ a {
 
 .thinking.has-tone, .agent-activity-row.has-tone { animation: reasoning-tone 90s linear both; }
 @keyframes reasoning-tone {
-  0% { color: var(--muted); }
-  33% { color: var(--accent); }
-  100% { color: var(--warn); }
+  0% { color: var(--muted); font-weight: 400; }
+  33% { color: var(--accent); font-weight: 400; }
+  33.01% { font-weight: 500; }
+  100% { color: var(--warn); font-weight: 600; }
 }
 
 .thinking-head {
@@ -6190,6 +6191,11 @@ a {
   box-shadow: 3px 3px 0 var(--scrim), 0 0 14px rgba(111, 211, 255, 0.3);
   animation: tooltip-in 120ms ease-out;
 }
+
+.disabled-tip-anchor { display: inline-flex; min-width: 0; max-width: 100%; }
+.disabled-tip-anchor > :disabled { pointer-events: none; }
+.disabled-tip-anchor:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.bar > .disabled-tip-anchor { flex: 0 0 30px; align-self: flex-end; }
 
 .tooltip::before,
 .tooltip::after {

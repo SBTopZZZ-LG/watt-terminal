@@ -65,7 +65,7 @@ describe('InputBar: the field sizes to its text', () => {
     expect(tag).toContain('aria-hidden="true"');
     expect(html).toContain('bar-mirror" aria-hidden="true">Ask the agent… </div>');
     // The shortcut hint is the input's tooltip, not its placeholder.
-    expect(tagHolding(html, 'textarea', 'bar-input')).toContain('title="Ctrl/Cmd+Shift+A to focus, Esc to return"');
+    expect(tagHolding(html, 'textarea', 'bar-input')).toContain('data-tip="Ctrl/Cmd+Shift+A to focus, Esc to return"');
   });
 
   it('the mirror holds the inline hint when the hint is the placeholder', () => {

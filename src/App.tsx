@@ -86,7 +86,6 @@ import type { HelpLoad } from './components/HelpDialog';
 import { SettingsDialog } from './components/SettingsDialog';
 import { SettingsBanner } from './components/SettingsBanner';
 import { IntegrateDialog } from './components/IntegrateDialog';
-import { Tooltip } from './components/Tooltip';
 import { ContextMenu } from './components/ContextMenu';
 
 const CTRL_C = '\u0003';
@@ -2685,7 +2684,6 @@ export default function App() {
       ) : (
         integrate.kind !== 'closed' && <IntegrateDialog key="user" phase={integrate} onStart={startIntegrate} onClose={closeIntegrate} local={localShell} />
       )}
-      <Tooltip />
       <ContextMenu
         terminal={{ state: effective, agentBusy: busy || sideBusy, pasteRoutesToPty: keyRoute.keys === 'pty' }}
         onClearTerminal={() => tab.clear(effectiveRef.current, (data) => handleTerminalInput(tab.id, data))}

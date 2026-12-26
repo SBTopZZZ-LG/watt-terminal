@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { TranscriptItem } from '../lib/transcript';
 import type { ThinkingMode } from '../lib/types';
 import { ThinkingBlock, ThinkingModeContext } from './ThinkingBlock';
+// @ts-expect-error type error without @types/node package
+import { readFileSync } from 'node:fs';
 
 type ThinkingItem = Extract<TranscriptItem, { kind: 'thinking' }>;
 
@@ -18,6 +20,14 @@ function html(item: ThinkingItem, mode: ThinkingMode): string {
 }
 
 describe('ThinkingBlock', () => {
+  it('keeps normal weight through blue, then makes longer thinking progressively heavier', () => {
+    const css = readFileSync(new URL('../App.css', import.meta.url), 'utf8') as string;
+    const keyframes = css.match(/@keyframes reasoning-tone\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(keyframes).toMatch(/33%\s*\{[^}]*font-weight:\s*400/);
+    expect(keyframes).toMatch(/33\.01%\s*\{[^}]*font-weight:\s*500/);
+    expect(keyframes).toMatch(/100%\s*\{[^}]*font-weight:\s*600/);
+    expect(css).toMatch(/\.thinking\.has-tone,\s*\.agent-activity-row\.has-tone\s*\{\s*animation:\s*reasoning-tone/);
+  });
   it('resumes the elapsed tone after mounting a still-streaming background chat', () => {
     vi.useFakeTimers();
     try {

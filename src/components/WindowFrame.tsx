@@ -61,7 +61,7 @@ export function WindowFrame({ children, mac = IS_MAC }: { children: ReactNode; m
         <div className="window-controls">
           {order.map((name) => (
             <button key={name} type="button" className={`window-control window-${name}`}
-              aria-label={controls[name].label} title={controls[name].label} onClick={controls[name].run}>
+              aria-label={controls[name].label} data-tip={controls[name].label} onClick={controls[name].run}>
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 {name === 'minimize' ? <path d="M3 8h10" /> : name === 'close' ? <path d="M4 4l8 8M12 4l-8 8" />
                   : maximized ? <path d="M5 5V3h8v8h-2M3 5h8v8H3z" /> : <path d="M3 3h10v10H3z" />}

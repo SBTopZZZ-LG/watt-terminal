@@ -55,15 +55,15 @@ export function AgentPanel({ ref, view, onExpand, busy = false, approvalPending 
           type="button"
           className="agent-rail"
           onClick={onExpand}
-          title={`Show the agent (${shortcutLabel('agent')})`}
+          data-tip={`Show the agent (${shortcutLabel('agent')})`}
           aria-label="Show the agent panel"
         >
           <img className="brand-mark" src={wattMark} width={212} height={256} alt="" aria-hidden="true" draggable={false} />
           {busy ? (
-            <span className="agent-rail-busy" role="img" aria-label="Agent is working" title="Agent is working" />
+            <span className="agent-rail-busy" role="img" aria-label="Agent is working" data-tip="Agent is working" />
           ) : null}
           {approvalPending ? (
-            <span className="agent-rail-approval" role="img" aria-label="Approval needed" title="Approval needed" />
+            <span className="agent-rail-approval" role="img" aria-label="Approval needed" data-tip="Approval needed" />
           ) : null}
           <span className="agent-rail-label">Agent</span>
         </button>
