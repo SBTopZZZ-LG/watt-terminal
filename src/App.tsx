@@ -2317,7 +2317,7 @@ export default function App() {
         setAutoApprove(next);
       }
       refreshAutoState(chat);
-    }, reportError);
+    }, (error) => { reportError(error); refreshAutoState(chat); });
   };
 
   /** Opens the consent dialog. Nothing is sent to the shell until the user confirms it there. */
@@ -2495,6 +2495,7 @@ export default function App() {
                 <div className="agent-control-glow" />
               </div>
               {findOpen && <FindBar focusToken={findToken} onClose={closeFind} />}
+              {!chatFullscreen && modelRefreshToastState !== null && <ModelRefreshToast removed={modelRefreshToastState.removed} onOpen={openSettingsModels} />}
             </div>
           </div>
         }
@@ -2628,6 +2629,7 @@ export default function App() {
               draftKey={conversationId ?? (chatId === CHAT_ID ? NEW_DRAFT_KEY : `${NEW_DRAFT_KEY}:${chatId}`)}
               draftDiscard={discardDraft}
             />
+            {chatFullscreen && modelRefreshToastState !== null && <ModelRefreshToast removed={modelRefreshToastState.removed} onOpen={openSettingsModels} />}
           </AgentPanel>
         }
       />
@@ -2652,9 +2654,6 @@ export default function App() {
             showChat();
           }}
         />
-      )}
-      {modelRefreshToastState !== null && (
-        <ModelRefreshToast removed={modelRefreshToastState.removed} dock={panel.dock} onOpen={openSettingsModels} />
       )}
       {settingsOpen && (
         <SettingsDialog
