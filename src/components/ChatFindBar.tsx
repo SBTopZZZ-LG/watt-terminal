@@ -158,6 +158,7 @@ export function ChatFindBar({ focusToken, onClose }: Props) {
   }
 
   function onBarKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     // Esc closes this bar only. Stopped here, so nothing above the bar (the panel, the document) takes the key too.
     if (e.key === 'Escape') {
       e.preventDefault();

@@ -574,6 +574,9 @@ pub fn redact_messages(messages: &[Value], redactor: &Redactor) -> Vec<Value> {
                     }
                     _ => {}
                 }
+                if obj.get(crate::core::chat::history::REPLAY_KEY).is_some_and(|value| !replay_is_safe(value, redactor)) {
+                    obj.remove(crate::core::chat::history::REPLAY_KEY);
+                }
                 if let Some(Value::String(reasoning)) = obj.get_mut(REASONING_KEY) {
                     *reasoning = redactor.redact(reasoning);
                 }
@@ -590,6 +593,16 @@ pub fn redact_messages(messages: &[Value], redactor: &Redactor) -> Vec<Value> {
             message
         })
         .collect()
+}
+
+/// A changed signed block cannot be replayed faithfully, so discard it rather than saving a secret or altering it.
+fn replay_is_safe(value: &Value, redactor: &Redactor) -> bool {
+    match value {
+        Value::String(s) => redactor.redact(s) == *s,
+        Value::Array(items) => items.iter().all(|item| replay_is_safe(item, redactor)),
+        Value::Object(items) => items.values().all(|item| replay_is_safe(item, redactor)),
+        _ => true,
+    }
 }
 
 /// Redacts the text of one content part: a text part, or a document. Other parts are not touched.
@@ -892,6 +905,17 @@ mod tests {
         let messages = vec![json!({"role": "assistant", "content": "ok", (REASONING_KEY): format!("I will use {SECRET}")})];
         let out = redact_messages(&messages, &redactor());
         assert_eq!(out[0][REASONING_KEY], "I will use [REDACTED]");
+        assert_eq!(out[0]["content"], "ok");
+    }
+
+    #[test]
+    fn redaction_drops_protocol_reasoning_if_new_secret_is_detected() {
+        let messages = vec![json!({"role":"assistant", "content":"ok", "watt_reasoning_replay": {
+            "origin":"origin", "fields":{"reasoning_details":[{"type":"reasoning.text", "text":"tok-value-123456", "signature":"sig"}]}
+        }})];
+        let redactor = Redactor::new(vec!["tok-value-123456".into()]);
+        let out = redact_messages(&messages, &redactor);
+        assert!(out[0].get("watt_reasoning_replay").is_none());
         assert_eq!(out[0]["content"], "ok");
     }
 

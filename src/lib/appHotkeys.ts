@@ -20,6 +20,12 @@ import { IS_MAC } from './platform';
 export type AppHotkey = 'find' | 'find-terminal' | 'clear' | 'zoom-in' | 'zoom-out' | 'zoom-reset' | 'settings' | 'new-tab' | 'close-tab' | 'next-tab' | 'prev-tab';
 
 /** The fields of a keyboard event that the mapping reads. A DOM KeyboardEvent satisfies this. */
+/** Let composition and focused transient UI handle Escape first. */
+export function fullscreenEscape(event: Pick<KeyboardEvent, 'key' | 'keyCode' | 'isComposing' | 'defaultPrevented'>, target: Pick<Element, 'closest'> | null): boolean {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return false;
+  return !target?.closest('[role="dialog"], .chat-find, [aria-expanded="true"][aria-controls="command-menu"]');
+}
+
 export interface HotkeyEvent {
   type: string;
   key: string;

@@ -1,4 +1,5 @@
 import { useId, useState } from 'react';
+import { DisabledTip } from './Tooltip';
 import type { TestResult } from '../lib/types';
 import { secretStoreShortName } from '../lib/platform';
 import {
@@ -488,7 +489,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                   />
                   <span
                     className="settings-tag"
-                    title={
+                    data-tip={
                       m.source === 'fetched'
                         ? 'From the provider list. Editing its id makes it Custom.'
                         : 'Added by hand, or renamed from a fetched model. Refreshes never remove it.'
@@ -516,24 +517,24 @@ export function ProviderEditor(p: ProviderEditorProps) {
                       onChange={(e) => setModel(m.key, (x) => ({ ...x, context_limit: e.target.value }))}
                     />
                   </label>
-                  <button
+                  <DisabledTip disabled={off || pending} text={testBlock ?? 'Send one short test message to this model'}><button
                     type="button"
                     disabled={off || pending}
                     aria-label={`Test ${m.id}`}
-                    title={testBlock ?? 'Send one short test message to this model'}
+                    data-tip={testBlock ?? 'Send one short test message to this model'}
                     onClick={() => p.onTest(m.id)}
                   >
                     Test
-                  </button>
-                  <button
+                  </button></DisabledTip>
+                  <DisabledTip disabled={off || isDefault} text={isDefault ? 'This is the default model. Choose another default first.' : 'Remove this model'}><button
                     type="button"
                     disabled={off || isDefault}
                     aria-label={`Remove model ${m.id}`}
-                    title={isDefault ? 'This is the default model. Choose another default first.' : 'Remove this model'}
+                    data-tip={isDefault ? 'This is the default model. Choose another default first.' : 'Remove this model'}
                     onClick={() => set({ models: draft.models.filter((x) => x.key !== m.key) })}
                   >
                     Remove
-                  </button>
+                  </button></DisabledTip>
                 </div>
                 {error && <span className="settings-error">{error}</span>}
                 {p.tests[m.id] && <TestLine state={p.tests[m.id]} />}
@@ -593,19 +594,19 @@ export function ProviderEditor(p: ProviderEditorProps) {
                             <div className="settings-variant-fields">
                               <label className="settings-inline-label">
                                 Id
-                                <input
+                                <DisabledTip disabled={off || isDefaultVariant} text={isDefaultVariant ? 'This is the default variant. Change the default variant first.' : undefined}><input
                                   type="text"
                                   aria-label={`Variant id in ${m.id}`}
                                   value={v.id}
                                   disabled={off || isDefaultVariant}
-                                  title={
+                                  data-tip={
                                     isDefaultVariant
                                       ? 'This is the default variant. Change the default variant first.'
                                       : undefined
                                   }
                                   spellCheck={false}
                                   onChange={(e) => setVariant(m.key, v.key, { id: e.target.value })}
-                                />
+                                /></DisabledTip>
                               </label>
                               <label className="settings-inline-label">
                                 Label
@@ -630,11 +631,11 @@ export function ProviderEditor(p: ProviderEditorProps) {
                                 />
                               </label>
                             </div>
-                            <button
+                            <DisabledTip disabled={off || isDefaultVariant} text={isDefaultVariant ? 'This is the default variant. Choose another default variant first.' : 'Remove this variant'}><button
                               type="button"
                               disabled={off || isDefaultVariant}
                               aria-label={`Remove variant ${v.id} from ${m.id}`}
-                              title={
+                              data-tip={
                                 isDefaultVariant
                                   ? 'This is the default variant. Choose another default variant first.'
                                   : 'Remove this variant'
@@ -642,7 +643,7 @@ export function ProviderEditor(p: ProviderEditorProps) {
                               onClick={() => removeVariant(m.key, v.key)}
                             >
                               Remove
-                            </button>
+                            </button></DisabledTip>
                             {problem && <span className="settings-error">{problem}</span>}
                           </li>
                         );
@@ -671,24 +672,24 @@ export function ProviderEditor(p: ProviderEditorProps) {
               }
             }}
           />
-          <button
+          <DisabledTip disabled={off || newModelId === '' || newModelTaken} text={newModelTaken ? 'That model is already listed.' : undefined}><button
             type="button"
             disabled={off || newModelId === '' || newModelTaken}
-            title={newModelTaken ? 'That model is already listed.' : undefined}
+            data-tip={newModelTaken ? 'That model is already listed.' : undefined}
             onClick={addModel}
           >
             Add custom model
-          </button>
+          </button></DisabledTip>
         </div>
         <div className="settings-inline">
-          <button
+          <DisabledTip disabled={off || fetchBlock !== null} text={fetchBlock ?? 'Fetch the model list from the provider and merge it into the saved models'}><button
             type="button"
             disabled={off || fetchBlock !== null}
-            title={fetchBlock ?? 'Fetch the model list from the provider and merge it into the saved models'}
+            data-tip={fetchBlock ?? 'Fetch the model list from the provider and merge it into the saved models'}
             onClick={p.onFetch}
           >
             {p.fetching ? 'Fetching...' : 'Fetch models'}
-          </button>
+          </button></DisabledTip>
           {p.fetchNote && <span className="settings-hint" role="status">{p.fetchNote}</span>}
           {p.fetchError && <span className="settings-error" role="alert">{p.fetchError}</span>}
         </div>

@@ -11,6 +11,7 @@
 //! A patch value that is out of range is refused, and nothing is written.
 
 use std::fs;
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,9 @@ pub struct UiState {
     pub panel: Option<PanelState>,
     pub font_size: Option<u32>,
     pub last_conversation_id: Option<String>,
+    /// Conversation IDs explicitly set to bypass; missing or malformed entries default to manual.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub bypass_conversations: BTreeSet<String>,
     /// `date` or `workspace`.
     pub history_group_by: Option<String>,
     /// `all` or `one`: how messages queued while the agent works are sent. Missing or invalid reads as `None` (all).
@@ -121,6 +125,7 @@ impl Default for UiState {
             panel: None,
             font_size: None,
             last_conversation_id: None,
+            bypass_conversations: BTreeSet::new(),
             history_group_by: None,
             queue_mode: None,
             thinking_mode: None,
@@ -246,6 +251,26 @@ impl UiStateStore {
         Ok(true)
     }
 
+    /// Atomically update a single conversation without racing unrelated UI patches.
+    pub fn set_conversation_bypass(&self, id: &str, on: bool) -> Result<(), PersistError> {
+        if !is_valid_id(id) { return Err(PersistError::Invalid("invalid conversation id".into())); }
+        let _guard = self.guard();
+        let mut state = self.read()?;
+        let changed = if on { state.bypass_conversations.insert(id.to_string()) } else { state.bypass_conversations.remove(id) };
+        if changed { self.write(&state)?; }
+        Ok(())
+    }
+
+    pub fn clear_conversation_bypasses(&self) -> Result<(), PersistError> {
+        let _guard = self.guard();
+        let mut state = self.read()?;
+        if !state.bypass_conversations.is_empty() {
+            state.bypass_conversations.clear();
+            self.write(&state)?;
+        }
+        Ok(())
+    }
+
     fn guard(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -291,6 +316,9 @@ fn tolerant(value: &Value) -> UiState {
             .and_then(Value::as_str)
             .filter(|id| is_valid_id(id))
             .map(str::to_string),
+        bypass_conversations: obj.get("bypass_conversations").and_then(Value::as_array).map(|items| {
+            items.iter().filter_map(Value::as_str).filter(|id| is_valid_id(id)).map(str::to_string).collect()
+        }).unwrap_or_default(),
         history_group_by: obj
             .get("history_group_by")
             .and_then(Value::as_str)
@@ -422,6 +450,34 @@ mod tests {
         assert_eq!(state, UiState::default());
         assert_eq!(state.version, UI_STATE_VERSION);
         assert!(state.panel.is_none() && state.font_size.is_none());
+    }
+
+    #[test]
+    fn conversation_bypass_persists_independently_and_survives_other_ui_patches() {
+        let tmp = TempDir::new();
+        let a = id(11);
+        let b = id(12);
+        let s = store(&tmp);
+        assert!(s.load().unwrap().bypass_conversations.is_empty());
+        s.set_conversation_bypass(&a, true).unwrap();
+        s.set_conversation_bypass(&b, true).unwrap();
+        s.patch(UiStatePatch { font_size: Some(Some(14)), ..UiStatePatch::default() }).unwrap();
+        let reopened = store(&tmp);
+        assert_eq!(reopened.load().unwrap().bypass_conversations, [a.clone(), b.clone()].into_iter().collect());
+        reopened.set_conversation_bypass(&a, false).unwrap();
+        assert_eq!(s.load().unwrap().bypass_conversations, [b].into_iter().collect());
+        s.clear_conversation_bypasses().unwrap();
+        assert!(reopened.load().unwrap().bypass_conversations.is_empty());
+    }
+
+    #[test]
+    fn malformed_or_missing_bypass_values_never_enable_a_conversation() {
+        let tmp = TempDir::new();
+        assert!(read_text(&tmp, "{}").bypass_conversations.is_empty());
+        assert!(read_text(&tmp, r#"{"bypass_conversations":true}"#).bypass_conversations.is_empty());
+        let value = format!(r#"{{"bypass_conversations":["{}", "../bad", true, null]}}"#, id(2));
+        assert_eq!(read_text(&tmp, &value).bypass_conversations, [id(2)].into_iter().collect());
+        assert!(store(&tmp).set_conversation_bypass("../bad", true).is_err());
     }
 
     #[test]

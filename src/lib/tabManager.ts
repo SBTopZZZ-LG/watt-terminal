@@ -27,6 +27,7 @@ export interface TabsSnapshot {
 
 export class TabManager {
   private tabs = new Map<string, TabController>();
+  private fitsPaused = false;
   private readonly closing = new Set<string>();
   private refreshSequence = 0;
   /** The number each tab was shown with when it was created ("Terminal N"). Never renumbered. */
@@ -53,6 +54,7 @@ export class TabManager {
       return existing;
     }
     const tab = this.build(id);
+    if (this.fitsPaused) void tab.fitToContainer.pause();
     this.tabs.set(id, tab);
     this.ordinals.set(id, this.tabs.size);
     if (this.activeId === null) {
@@ -69,6 +71,16 @@ export class TabManager {
   /** Every terminal, in tab-strip order. */
   list(): TabController[] {
     return [...this.tabs.values()];
+  }
+
+  async pauseFits(): Promise<void> {
+    this.fitsPaused = true;
+    await Promise.all(this.list().map((tab) => tab.fitToContainer.pause()));
+  }
+
+  resumeFits(): void {
+    this.fitsPaused = false;
+    for (const tab of this.list()) tab.fitToContainer.resume();
   }
 
   /** The number a tab was created with ("Terminal N" when it has no other title). 1 for an unknown id. */

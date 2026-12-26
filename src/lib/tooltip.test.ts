@@ -6,10 +6,12 @@ import {
   TIP_MAX_CHARS,
   TIP_REOPEN_MS,
   capText,
+  dismissTipForKey,
   isClipped,
   placement,
   resolveTip,
   showDelay,
+  withTipDescription,
 } from './tooltip';
 import type { TipNode } from './tooltip';
 
@@ -24,6 +26,19 @@ function node(attrs: Record<string, string>, parent: TipNode | null = null, tagN
 
 const NEVER = () => false;
 const ALWAYS = () => true;
+
+it('preserves existing descriptions and avoids duplicating the tooltip id', () => {
+  expect(withTipDescription(null, 'tip')).toBe('tip');
+  expect(withTipDescription('hint error', 'tip')).toBe('hint error tip');
+  expect(withTipDescription('hint tip', 'tip')).toBe('hint tip');
+});
+
+it('dismisses tips on Escape and typing without dismissing button tips for unrelated keys', () => {
+  expect(dismissTipForKey('Escape', 'BUTTON')).toBe(true);
+  expect(dismissTipForKey('a', 'TEXTAREA')).toBe(true);
+  expect(dismissTipForKey('a', 'INPUT')).toBe(true);
+  expect(dismissTipForKey('a', 'BUTTON')).toBe(false);
+});
 
 describe('placement', () => {
   const viewport = { width: 800, height: 600 };
@@ -115,9 +130,12 @@ describe('resolveTip', () => {
     expect(seen).toEqual([el]);
   });
 
-  it('ignores typing targets', () => {
-    expect(resolveTip(node({ 'data-tip': 'x' }, null, 'INPUT'), ALWAYS)).toBeNull();
-    expect(resolveTip(node({ 'data-tip': 'x' }, null, 'TEXTAREA'), ALWAYS)).toBeNull();
+  it('shows explicit typing-target tips but does not inherit tips from their containers', () => {
+    const parent = node({ 'data-tip': 'parent' });
+    expect(resolveTip(node({}, parent, 'INPUT'), ALWAYS)).toBeNull();
+    expect(resolveTip(node({}, parent, 'TEXTAREA'), ALWAYS)).toBeNull();
+    expect(resolveTip(node({ 'data-tip': 'input help' }, parent, 'INPUT'), ALWAYS)?.text).toBe('input help');
+    expect(resolveTip(node({ 'data-tip': 'textarea help' }, parent, 'TEXTAREA'), ALWAYS)?.text).toBe('textarea help');
   });
 
   it('ignores everything inside the terminal', () => {
