@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, useContext, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { UIEvent } from 'react';
 import { isAtBottom } from '../lib/stickScroll';
 import type { TranscriptItem } from '../lib/transcript';
@@ -9,6 +9,15 @@ type ThinkingItem = Extract<TranscriptItem, { kind: 'thinking' }>;
 
 /** The setting the transcript's reasoning blocks follow. Provided by Transcript; a block outside it uses the default. */
 export const ThinkingModeContext = createContext<ThinkingMode>(DEFAULT_THINKING_MODE);
+
+/** Anchor the CSS animation to the call time, including time spent in another chat. */
+export function useReasoningTone(startedAt: number | undefined, endedAt: number | undefined, streaming: boolean) {
+  return useMemo(() => {
+    if (startedAt === undefined) return undefined;
+    const end = streaming ? Date.now() : (endedAt ?? Date.now());
+    return { animationDelay: `-${Math.max(0, end - startedAt)}ms`, animationPlayState: streaming ? 'running' as const : 'paused' as const };
+  }, [startedAt, endedAt, streaming]);
+}
 
 /**
  * One model call's reasoning. The header toggles it (a button, aria-expanded). The body is plain text in a box of fixed
@@ -38,8 +47,9 @@ export function ThinkingBlock({ item }: { item: ThinkingItem }) {
   };
 
   const bodyId = `${uid}-body`;
+  const tone = useReasoningTone(item.startedAt, item.endedAt, item.streaming);
   return (
-    <div className={`thinking${item.streaming ? ' is-streaming' : ''}`}>
+    <div className={`thinking${item.streaming ? ' is-streaming' : ''}${tone ? ' has-tone' : ''}`} style={tone}>
       <button
         type="button"
         className="thinking-head"

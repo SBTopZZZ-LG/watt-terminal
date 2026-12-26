@@ -85,6 +85,8 @@ export interface Transcript {
   nextId: number;
   /** The model is working on a reply and has not produced output yet. */
   thinking: boolean;
+  /** Start of the current model call, used for the live thinking indicator and reasoning duration. */
+  thinkingStartedAt?: number;
   /** The conversation's todo list, shown by the todo panel. Replaced as a whole. */
   todos: TodoItem[];
   /**
@@ -140,8 +142,6 @@ export function hasOlder(t: Pick<Transcript, 'older'>): boolean {
   return t.older.length > 0;
 }
 
-/** The note shown when a reply is discarded because a command finished while it was made (see `reply_discarded`). */
-export const REDO_NOTE = 'Command finished: redoing the reply.';
 
 /** The note shown once in a turn when older content was left out of a request. */
 export const TRIM_NOTE = 'Older messages or tool output were left out of the request to fit the model\'s context window.';
@@ -425,7 +425,7 @@ function appendReasoning(t: Transcript, text: string, at: number | undefined): T
   if (opening === '') {
     return t;
   }
-  return add(t, (id) => ({ id, kind: 'thinking', text: opening, streaming: true, startedAt: at }));
+  return add(t, (id) => ({ id, kind: 'thinking', text: opening, streaming: true, startedAt: t.thinking ? (t.thinkingStartedAt ?? at) : at }));
 }
 
 /** Closes the open reasoning block, if the last item is one. */
@@ -448,7 +448,7 @@ function applyAgentEvent(t0: Transcript, ev: AgentEvent, at: number | undefined,
       return appendDelta(t, ev.text);
     case 'thinking':
       // A model call starts with thinking active. The items it adds from here on are its own (see `reply_discarded`).
-      return ev.active ? { ...t, thinking: true, callStart: t.nextId } : { ...t, thinking: false };
+      return ev.active ? { ...t, thinking: true, thinkingStartedAt: at, callStart: t.nextId } : { ...t, thinking: false, thinkingStartedAt: undefined };
     case 'tool_call':
       // The todo tool's rows are not shown: the panel is the view of the list, so the call is not an item (or in flight).
       // The question tool's rows are not shown either: the card is the view of the question.
@@ -566,7 +566,7 @@ function applyAgentEvent(t0: Transcript, ev: AgentEvent, at: number | undefined,
       // rows, approvals, questions and notices stay, and so do the items from before the call.
       const from = t.callStart ?? t.nextId;
       const items = t.items.filter((i) => !((i.kind === 'agent' || i.kind === 'thinking') && i.id >= from));
-      return add({ ...t, items, thinking: false, callStart: null }, (id) => ({ id, kind: 'notice', text: REDO_NOTE, muted: true }));
+      return { ...t, items, thinking: false, callStart: null };
     }
     case 'context_usage':
       return contextUsage(t, ev);

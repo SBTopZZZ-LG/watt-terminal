@@ -276,8 +276,8 @@ impl Chat {
         send_to(&self.events, ev);
     }
 
-    /// A restarted terminal starts with the approval state a new session had: approve-all off, no `send_keys` memory,
-    /// and the project-rules notice comes again. The conversation itself carries over (see `restart_session`).
+    /// A restarted terminal clears the old shell's approval scope and `send_keys` memory; the caller restores the
+    /// conversation's saved mode for the new shell. The project-rules notice comes again.
     fn reset_for_new_shell(&self) {
         self.approvals.set_auto_approve(false, 0);
         *self.approvals.send_keys_memory() = SendKeysMemory::default();
@@ -690,6 +690,7 @@ async fn restart_session(
     app: tauri::AppHandle,
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
+    persist: State<'_, PersistState>,
 ) -> Result<StartResult, String> {
     // Looked up without removing, so two restarts cannot each remove the other's new tab.
     let Some(old) = reg.get(&session_id) else {
@@ -799,6 +800,9 @@ async fn restart_session(
                 // The new shell is a new session: the next turn is told so, once (see `Conversation::note_new_shell_session`).
                 chat.conversation.note_new_shell_session();
                 chat.reset_for_new_shell();
+                let bypass = persist.0.as_ref().and_then(|store| store.ui.load().ok())
+                    .is_some_and(|state| state.bypass_conversations.contains(&chat.conversation.id()));
+                restore_conversation_approval(&chat, bypass);
             }
             Ok(result)
         }
@@ -1211,6 +1215,7 @@ async fn new_conversation(
             return Err(BUSY_REFUSAL.into());
         }
         chat.conversation.reset().map_err(io_err)?;
+        chat.approvals.set_auto_approve(false, LOCAL_KEY);
     }
     // Without a store there is no remembered conversation to forget. The remembered one is chat `main`'s (see `load_conversation`).
     if chat.id == MAIN && let Some(store) = persist.0.clone() {
@@ -1253,12 +1258,27 @@ fn answer_questions(
     chat_of(&chats, &chat_id)?.approvals.questions().decide(&call_id, answers)
 }
 
+fn change_conversation_approval(chat: &Chat, level: u64, store: Option<&Persist>, on: bool) -> Result<(), String> {
+    let _turn = lock(&chat.turn_cancel);
+    let saved = store.ok_or_else(|| NO_STORE.to_string()).and_then(|store| store.ui.set_conversation_bypass(&chat.conversation.id(), on).map_err(|e| e.to_string()));
+    if let Err(e) = saved {
+        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        return Err(format!("approval mode could not be saved; switched to manual for now, but the previous saved mode may return when reopened: {e}"));
+    }
+    chat.approvals.set_auto_approve(on, level);
+    Ok(())
+}
+
+/// A persisted mode is restored to the local shell; nested shells retain their usual suspension rules.
+fn restore_conversation_approval(chat: &Chat, bypass: bool) {
+    chat.approvals.set_auto_approve(bypass, LOCAL_KEY);
+}
+
 #[tauri::command]
-fn set_auto_approve(chat_id: String, on: bool, reg: State<'_, Reg>, chats: State<'_, ChatReg>) -> Result<(), String> {
+fn set_auto_approve(chat_id: String, on: bool, reg: State<'_, Reg>, chats: State<'_, ChatReg>, persist: State<'_, PersistState>) -> Result<(), String> {
     // The shell on top is the level approve-all is tied to. The terminal supplies it, not the frontend.
     let (chat, tab) = chat_and_default(&reg, &chats, &chat_id)?;
-    chat.approvals.set_auto_approve(on, top_key_of(tab.as_deref()));
-    Ok(())
+    change_conversation_approval(&chat, top_key_of(tab.as_deref()), persist.0.as_deref(), on)
 }
 
 /// Approve-all as the shell on top sees it: `auto` is on (in whichever shell), `suspended` is on but was switched on in
@@ -1623,8 +1643,10 @@ async fn load_conversation(
         if chat.agent_busy.load(Ordering::SeqCst) {
             return Err(BUSY_REFUSAL.into());
         }
+        let bypass = store.ui.load().map_err(|e| e.to_string())?.bypass_conversations.contains(&id);
         chat.conversation.restore(id.clone(), resumed.history, todos.clone(), in_turn);
         chat.conversation.set_last_usage(context.clone());
+        restore_conversation_approval(&chat, bypass);
     }
     // The remembered last conversation is one value for the app, so only chat `main` writes it.
     if chat.id == MAIN {
@@ -1880,8 +1902,12 @@ async fn compact_conversation(
     })
     .await?;
     let out_todos = current_todos.clone();
-    chat.conversation.adopt(new_id.clone(), seeded, current_todos);
-    chat.conversation.set_last_usage(None);
+    {
+        let _turn = lock(&chat.turn_cancel);
+        chat.conversation.adopt(new_id.clone(), seeded, current_todos);
+        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.conversation.set_last_usage(None);
+    }
     drop(end);
     Ok(LoadedConversation { id: new_id, title: saved_title, messages, todos: out_todos, context: None })
 }
@@ -1950,8 +1976,12 @@ async fn fork_conversation(
     .await?;
     let out_todos = current_todos.clone();
     let out_context = context.clone();
-    chat.conversation.adopt(new_id.clone(), History::from_messages(snapshot.clone()), current_todos);
-    chat.conversation.set_last_usage(out_context.clone());
+    {
+        let _turn = lock(&chat.turn_cancel);
+        chat.conversation.adopt(new_id.clone(), History::from_messages(snapshot.clone()), current_todos);
+        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.conversation.set_last_usage(out_context.clone());
+    }
     drop(end);
     Ok(LoadedConversation { id: new_id, title: saved_title, messages: snapshot, todos: out_todos, context: out_context })
 }
@@ -1990,10 +2020,15 @@ fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> R
     for chat in chats {
         if target.is_none_or(|id| chat.conversation.id() == id) {
             chat.conversation.reset().map_err(io_err)?;
+            chat.approvals.set_auto_approve(false, LOCAL_KEY);
             reset = true;
         }
     }
     deleted.map_err(|e| e.to_string())?;
+    match target {
+        Some(id) => store.ui.set_conversation_bypass(id, false),
+        None => store.ui.clear_conversation_bypasses(),
+    }.map_err(|e| e.to_string())?;
     Ok(reset)
 }
 
@@ -2657,6 +2692,42 @@ fn list_chats(reg: State<'_, Reg>, chats: State<'_, ChatReg>) -> Vec<ChatInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_mode_is_conversation_scoped_and_storage_failures_fail_closed() {
+        let tmp = core::settings::test_support::TempDir::new();
+        let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
+        let chat = Chat::new("main").unwrap();
+        let old_id = chat.conversation.id();
+        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
+        assert!(chat.approvals.auto_approve());
+        assert!(store.ui.load().unwrap().bypass_conversations.contains(&old_id));
+        chat.conversation.reset().unwrap();
+        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        assert!(!store.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()));
+        assert!(store.ui.load().unwrap().bypass_conversations.contains(&old_id));
+        let reopened = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
+        restore_conversation_approval(&chat, reopened.ui.load().unwrap().bypass_conversations.contains(&old_id));
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::On);
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY + 1), AutoState::Suspended);
+        restore_conversation_approval(&chat, reopened.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()));
+        assert!(!chat.approvals.auto_approve());
+        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
+        assert!(change_conversation_approval(&chat, LOCAL_KEY, None, false).is_err());
+        assert!(!chat.approvals.auto_approve());
+    }
+
+    #[test]
+    fn deleting_a_conversation_removes_its_mode_and_resets_the_live_gate() {
+        let tmp = core::settings::test_support::TempDir::new();
+        let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
+        let chat = Arc::new(Chat::new("main").unwrap());
+        let id = chat.conversation.id();
+        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
+        assert!(delete_saved(std::slice::from_ref(&chat), &store, Some(&id)).unwrap());
+        assert!(!chat.approvals.auto_approve());
+        assert!(!store.ui.load().unwrap().bypass_conversations.contains(&id));
+    }
 
     #[test]
     fn shim_ids_are_distinct_per_call() {

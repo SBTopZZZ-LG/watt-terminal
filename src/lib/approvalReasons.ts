@@ -13,7 +13,7 @@ export type AskReasonCode = Exclude<ApprovalReasonCode, 'approve_all' | 'rule' |
  */
 export const AUTO_PER_TURN = 8;
 
-/** The user-facing name of approve-all (the session-only bypass). Wire codes stay `approve_all`. Change it here only. */
+/** The user-facing name of approve-all. Wire codes stay `approve_all`. Change it here only. */
 export const BYPASS_LABEL = 'bypass';
 
 /**

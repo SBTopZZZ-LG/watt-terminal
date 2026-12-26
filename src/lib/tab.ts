@@ -117,7 +117,7 @@ export class TabController {
   /** The xterm instance. Created with the controller, opened once by mount(). */
   readonly term: Terminal;
   readonly search: SearchAddon;
-  readonly fitToContainer: () => Promise<void>;
+  readonly fitToContainer: ReturnType<typeof createFitter>;
   private readonly fitAddon: FitAddon;
   private readonly unicode: Unicode11Addon;
   private readonly marks: CommandMarks;

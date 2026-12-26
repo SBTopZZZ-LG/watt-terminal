@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { TranscriptItem } from '../lib/transcript';
 import type { ThinkingMode } from '../lib/types';
@@ -18,6 +18,21 @@ function html(item: ThinkingItem, mode: ThinkingMode): string {
 }
 
 describe('ThinkingBlock', () => {
+  it('resumes the elapsed tone after mounting a still-streaming background chat', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(45_000);
+      expect(html({ ...streaming, startedAt: 10_000 }, 'auto')).toContain('animation-delay:-35000ms;animation-play-state:running');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('freezes the completed tone at the end time rather than the time it is rendered', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100_000);
+      expect(html({ ...ended, startedAt: 1_000, endedAt: 61_000 }, 'auto')).toContain('animation-delay:-60000ms;animation-play-state:paused');
+    } finally { vi.useRealTimers(); }
+  });
   it('auto while streaming: open, with the static Reasoning label and no spinner', () => {
     const out = html(streaming, 'auto');
     expect(out).toContain('aria-expanded="true"');

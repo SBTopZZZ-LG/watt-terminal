@@ -298,10 +298,10 @@ export function InputBar(props: Props) {
   const bypassOn = props.autoApprove && !props.autoSuspended;
   const bypassSuspended = props.autoApprove && props.autoSuspended === true;
   const approvalTip = bypassOn
-    ? 'Bypass is ON: the agent runs every command without asking, even ones your deny rules or the built-in checks would block. It resets when Watt restarts. Click to turn off.'
+    ? 'Bypass is ON: the agent runs every command without asking, even ones your deny rules or the built-in checks would block. It is saved for this conversation and restored when reopened. Click to turn off.'
     : bypassSuspended
       ? 'Bypass was turned on in another shell, so it is off in this one: every command here asks for your approval. Click to turn it on here.'
-      : 'manual: each command asks for approval. Click (or Shift+Tab) to bypass approval for this session.';
+      : 'manual: each command asks for approval. Click (or Shift+Tab) to bypass approval for this conversation.';
   const toggleClass = bypassOn ? 'bar-approval-toggle is-bypass' : bypassSuspended ? 'bar-approval-toggle is-suspended' : 'bar-approval-toggle';
 
   /**
@@ -573,7 +573,7 @@ export function InputBar(props: Props) {
 
   function onKeyDown(e: ReactKeyboardEvent<HTMLTextAreaElement>) {
     // Locked: no key acts here (the field used to be disabled, which took its keys too). Focus stays, the keys do nothing.
-    if (props.locked || e.nativeEvent.isComposing) {
+    if (props.locked || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
       return;
     }
     // The menu first: plain keys move, accept or dismiss it. A Ctrl/Meta/Alt chord is not the menu's: it falls

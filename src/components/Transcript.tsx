@@ -21,7 +21,7 @@ import { visibleEscapes } from '../lib/visibleEscapes';
 import { BUSY_TIP } from '../lib/switchGuard';
 import { Markdown } from './Markdown';
 import { BrailleSpinner } from './BrailleSpinner';
-import { ThinkingBlock, ThinkingModeContext } from './ThinkingBlock';
+import { ThinkingBlock, ThinkingModeContext, useReasoningTone } from './ThinkingBlock';
 import { ApprovalCountdown } from './ApprovalCountdown';
 import { useImageViewer } from './ImageViewer';
 import { ActiveChatContext } from '../lib/activeChat';
@@ -36,6 +36,7 @@ interface Props {
   busy: boolean;
   /** The model is working and has not produced output yet. */
   thinking: boolean;
+  thinkingStartedAt?: number;
   /** An approval card waits for an answer. Shows the header's approval badge. */
   approvalPending?: boolean;
   open: boolean;
@@ -67,6 +68,8 @@ interface Props {
   onNewChat?: () => void;
   /** Whether any terminal is visible to the shown chat. False adds a hint to the empty state. Defaults to true. */
   hasTerminal?: boolean;
+  fullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }
 
 /** The agent conversation, docked above the input bar. Collapsible, scrollable, and capped by CSS. */
@@ -74,6 +77,7 @@ export function Transcript({
   items,
   busy,
   thinking,
+  thinkingStartedAt,
   approvalPending = false,
   open,
   onToggle,
@@ -92,7 +96,10 @@ export function Transcript({
   onLoadOlder,
   onNewChat,
   hasTerminal = true,
+  fullscreen = false,
+  onToggleFullscreen,
 }: Props) {
+  const activityTone = useReasoningTone(thinking ? thinkingStartedAt : undefined, undefined, true);
   const bodyRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const newOff = newBlocked ?? busy;
@@ -280,6 +287,9 @@ export function Transcript({
           {approvalPending && <span className="approval-needed">approval needed</span>}
           <span className="toggle">{open ? 'Hide' : 'Show'}</span>
         </button>
+        {onToggleFullscreen && <button type="button" className="transcript-fullscreen" aria-label={fullscreen ? 'Exit full screen chat' : 'Full screen chat'} aria-pressed={fullscreen} data-tip={fullscreen ? 'Exit full screen' : 'Full screen chat'} onClick={onToggleFullscreen}>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" /></svg>
+        </button>}
         {onDock && dock && <DockButtons dock={dock} onDock={onDock} />}
         {onToggleHistory && <HistoryButton pressed={view === 'history'} onClick={onToggleHistory} />}
         {onNewChat && (
@@ -328,7 +338,7 @@ export function Transcript({
           <ThinkingModeContext.Provider value={thinkingMode}>{renderEntries(entries, onApprove, onAnswerQuestions)}</ThinkingModeContext.Provider>
           {/* Last in the body, so the follow-scroll keeps it in view. Only while a turn is in flight. */}
           {busy && (
-            <div className="agent-activity-row" role="status">
+            <div className={`agent-activity-row${activityTone ? ' has-tone' : ''}`} style={activityTone} role="status">
               <BrailleSpinner />
               <span>{activityLabel({ items, thinking })}</span>
             </div>

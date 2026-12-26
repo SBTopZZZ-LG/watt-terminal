@@ -71,6 +71,27 @@ const SIZE_A: Size = { rows: 30, cols: 100 };
 const SIZE_B: Size = { rows: 40, cols: 120 };
 
 describe('createFitter', () => {
+  it('drains an in-flight resize, freezes queued and later fits, then resumes', async () => {
+    const f = fake(SIZE_A);
+    const fit = createFitter(f.deps);
+    const first = fit();
+    await tick();
+    const queued = fit();
+    const paused = fit.pause();
+    f.proposal.size = SIZE_B;
+    f.settle[0]();
+    await Promise.all([first, queued, paused]);
+    await fit();
+    expect(f.ptyCalls).toEqual([SIZE_A]);
+    expect(f.termCalls).toEqual([SIZE_A]);
+    fit.resume();
+    const resumed = fit();
+    await tick();
+    f.settle[1]();
+    await resumed;
+    expect(f.ptyCalls).toEqual([SIZE_A, SIZE_B]);
+    expect(f.termCalls).toEqual([SIZE_A, SIZE_B]);
+  });
   it('resizes the PTY, then xterm, when the container differs from xterm', async () => {
     const f = fake(SIZE_A);
     const fit = createFitter(f.deps);

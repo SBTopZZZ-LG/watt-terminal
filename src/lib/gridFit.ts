@@ -19,6 +19,8 @@ export function overflowsHost(screenRight: number, hostRight: number, padRight: 
 export const MAX_SELF_CHECK_REFITS = 3;
 
 export interface OverflowGuardDeps {
+  /** Checks are suspended while terminal fitting is intentionally paused. */
+  enabled?(): boolean;
   /** Null when the terminal is not on screen yet. Nothing is checked then. */
   measure(): GridMeasure | null;
   /** Runs a fit and resolves when it is done. */
@@ -38,6 +40,7 @@ export function createOverflowGuard(deps: OverflowGuardDeps): () => Promise<void
 
   return async () => {
     for (;;) {
+      if (deps.enabled && !deps.enabled()) return;
       const m = deps.measure();
       if (m === null || !overflowsHost(m.screenRight, m.hostRight, m.padRight)) {
         refits = 0;

@@ -102,7 +102,7 @@ Typing `/` opens an autocomplete menu: ArrowUp/Down moves, Enter or Tab accepts,
 
 ## Approvals
 
-Approval mode is set in Settings, under **Approvals**. **Manual** (the default) asks before every `run_command` and the first `send_keys` into a command. **Regex rules** lets you allow or deny commands by pattern, with a built-in deny list and a cap on automatic approvals per turn. **Bypass** is a separate, session-only switch that resets when the app restarts. While it is on, the approval chip above the input turns orange and its tooltip says so. It applies to the shell it was turned on in: commands in another shell still ask. Each approval card names the terminal the call runs in. Under **When I deny a call**, **Keep working** (the default) lets the agent try another way after a denied call, and **Stop** ends the turn.
+Approval mode is set in Settings, under **Approvals**. **Manual** (the default) asks before every `run_command` and the first `send_keys` into a command. **Regex rules** lets you allow or deny commands by pattern, with a built-in deny list and a cap on automatic approvals per turn. **Bypass** is a separate switch saved per conversation and restored to the local shell when it reopens, including after restarting Watt. New conversations start in manual. While bypass is on, the approval chip above the input turns orange and its tooltip says so. It applies to the shell it was turned on in: commands in another shell still ask, unless the nested-shell setting says otherwise. Each approval card names the terminal the call runs in. Under **When I deny a call**, **Keep working** (the default) lets the agent try another way after a denied call, and **Stop** ends the turn.
 
 ## Configuration and data
 

@@ -29,7 +29,7 @@ import { isOwnedByChat, tabCloseRefusal, tabCreateRefusal } from './lib/tabStrip
 import { nextTabId } from './lib/tabKeys';
 import type { TabController } from './lib/tab';
 import type { TabState } from './lib/tabState';
-import { appHotkeyFor } from './lib/appHotkeys';
+import { appHotkeyFor, fullscreenEscape } from './lib/appHotkeys';
 import { findZone } from './lib/findZone';
 import { isEditableElement, isSelectAllKey, selectAllTarget, selectContentsOf } from './lib/selectAll';
 import { effectiveState, focusAfter, isFocusBarHotkey, routeFor } from './lib/inputState';
@@ -144,6 +144,36 @@ export default function App() {
   const [transcript, dispatchTranscript] = useReducer(transcriptReducer, EMPTY_TRANSCRIPT);
   // The agent panel's dock, sizes and open state. Saved on every change (see the effect below).
   const [panel, dispatchPanel] = useReducer(panelReducer, undefined, () => loadPanelLayout(defaultSizeStorage()));
+  const [chatFullscreen, setChatFullscreen] = useState(false);
+  const fullscreenGeneration = useRef(0);
+  const exitChatFullscreen = () => {
+    fullscreenGeneration.current++;
+    setChatFullscreen(false);
+    tabs.resumeFits();
+    requestAnimationFrame(() => { for (const terminal of tabs.list()) void terminal.fitToContainer(); });
+  };
+  const toggleChatFullscreen = () => {
+    if (chatFullscreen) { exitChatFullscreen(); return; }
+    const generation = ++fullscreenGeneration.current;
+    void tabs.pauseFits().then(() => {
+      if (fullscreenGeneration.current === generation) setChatFullscreen(true);
+    });
+  };
+  useEffect(() => {
+    if (!chatFullscreen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (fullscreenEscape(event, target)) {
+        event.preventDefault();
+        event.stopPropagation();
+        exitChatFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onEscape, true);
+    return () => window.removeEventListener('keydown', onEscape, true);
+  }, [chatFullscreen]);
+  useEffect(() => () => { fullscreenGeneration.current++; tabs.resumeFits(); }, []);
+  useEffect(() => { if (chatFullscreen && !panel.open) exitChatFullscreen(); }, [chatFullscreen, panel.open]);
   // The panel's auto-hide while a full-screen program runs (see altPanel.ts). A ref: the listeners read it as it is now.
   const altPanel = useRef<AltPanelState>(INITIAL_ALT_PANEL);
   /** A panel action the user took (a button, the hotkey, a toast, History). Inside a full-screen run it takes control of the panel. */
@@ -811,7 +841,7 @@ export default function App() {
         case 'done':
           // The turn ended: a question still waiting for an answer is closed (nobody can answer it now).
           setAgentReq((cur) => agentRequestAfter(cur, ev));
-          dispatchTranscript({ type: 'agent_event', event: ev });
+          dispatchTranscript({ type: 'agent_event', event: ev, at: Date.now() });
           // Reconcile with the status: a lost finish event leaves a stale command id holding the border on,
           // but at a local idle prompt no agent command can still be running.
           {
@@ -2287,7 +2317,7 @@ export default function App() {
         setAutoApprove(next);
       }
       refreshAutoState(chat);
-    }, reportError);
+    }, (error) => { reportError(error); refreshAutoState(chat); });
   };
 
   /** Opens the consent dialog. Nothing is sent to the shell until the user confirms it there. */
@@ -2444,6 +2474,7 @@ export default function App() {
       <Workspace
         ref={workspaceRef}
         dock={panel.dock}
+        fullscreen={chatFullscreen}
         terminal={
           <div className="terminal-area">
             <TabStrip newTabsVisible={newTabsVisible} chatId={chatId} chatSlots={chatSlots} />
@@ -2464,6 +2495,7 @@ export default function App() {
                 <div className="agent-control-glow" />
               </div>
               {findOpen && <FindBar focusToken={findToken} onClose={closeFind} />}
+              {!chatFullscreen && modelRefreshToastState !== null && <ModelRefreshToast removed={modelRefreshToastState.removed} onOpen={openSettingsModels} />}
             </div>
           </div>
         }
@@ -2489,12 +2521,15 @@ export default function App() {
             thinking={transcript.thinking}
             approvalPending={pendingApproval !== null}
           >
-            {stripChats.length > 1 && <ChatStrip chats={stripChats} activeId={chatId} onSelect={switchChat} onClose={closeChat} />}
+            {(stripChats.length > 1 || chatFullscreen) && <ChatStrip chats={stripChats} activeId={chatId} onSelect={(id) => { if (chatFullscreen) exitChatFullscreen(); switchChat(id); }} onClose={closeChat} />}
             {chatFindOpen && <ChatFindBar focusToken={chatFindToken} onClose={closeChatFind} />}
             <Transcript
               items={transcript.items}
               busy={busy}
               thinking={transcript.thinking}
+              thinkingStartedAt={transcript.thinkingStartedAt}
+              fullscreen={chatFullscreen}
+              onToggleFullscreen={toggleChatFullscreen}
               thinkingMode={thinkingMode}
               hasTerminal={tabs.list().some((t) => isOwnedByChat(t.getSnapshot().owner, chatId))}
               hasOlder={hasOlder(transcript)}
@@ -2594,6 +2629,7 @@ export default function App() {
               draftKey={conversationId ?? (chatId === CHAT_ID ? NEW_DRAFT_KEY : `${NEW_DRAFT_KEY}:${chatId}`)}
               draftDiscard={discardDraft}
             />
+            {chatFullscreen && modelRefreshToastState !== null && <ModelRefreshToast removed={modelRefreshToastState.removed} onOpen={openSettingsModels} />}
           </AgentPanel>
         }
       />
@@ -2618,9 +2654,6 @@ export default function App() {
             showChat();
           }}
         />
-      )}
-      {modelRefreshToastState !== null && (
-        <ModelRefreshToast removed={modelRefreshToastState.removed} dock={panel.dock} onOpen={openSettingsModels} />
       )}
       {settingsOpen && (
         <SettingsDialog

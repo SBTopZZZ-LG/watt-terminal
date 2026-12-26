@@ -33,14 +33,23 @@ function sameSize(a: Size, b: Size): boolean {
  * and the loop runs until xterm matches the container or MAX_FIT_PASSES is reached. If the PTY resize fails, xterm is
  * left alone, the error is reported, and the call ends. A later call (the next tick) tries again.
  */
-export function createFitter(deps: FitDeps): () => Promise<void> {
+export interface Fitter {
+  (): Promise<void>;
+  pause(): Promise<void>;
+  resume(): void;
+  isPaused(): boolean;
+}
+
+export function createFitter(deps: FitDeps): Fitter {
   let queue: Promise<void> = Promise.resolve();
+  let paused = false;
 
   const fitLoop = async (): Promise<void> => {
-    if (!deps.connected()) {
+    if (paused || !deps.connected()) {
       return;
     }
     for (let pass = 0; pass < MAX_FIT_PASSES; pass++) {
+      if (paused) return;
       const size = deps.proposeSize();
       if (!size || sameSize(size, deps.currentSize())) {
         return;
@@ -55,10 +64,15 @@ export function createFitter(deps: FitDeps): () => Promise<void> {
     }
   };
 
-  return () => {
+  const fit = (() => {
+    if (paused) return Promise.resolve();
     const run = queue.then(fitLoop);
     // A failed run must not block the calls queued behind it.
     queue = run.catch(() => undefined);
     return run;
-  };
+  }) as Fitter;
+  fit.pause = () => { paused = true; return queue; };
+  fit.resume = () => { paused = false; };
+  fit.isPaused = () => paused;
+  return fit;
 }
