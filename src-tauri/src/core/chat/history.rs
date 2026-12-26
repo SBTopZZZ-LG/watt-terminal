@@ -159,6 +159,7 @@ impl History {
                 obj.remove(STEER_KEY);
                 obj.remove(REASONING_KEY);
                 if let Some(replay) = obj.remove(REPLAY_KEY)
+                    && role(m) == Some("assistant")
                     && origin.is_some_and(|origin| replay.get("origin").and_then(Value::as_str) == Some(origin))
                     && let Some(fields) = replay.get("fields").and_then(Value::as_object)
                 {
@@ -342,6 +343,9 @@ fn repair_user(mut m: Value) -> Option<Value> {
 /// Repairs an assistant message for `from_messages`: the content shape, and the tool calls (usable, unique ids
 /// only; no `tool_calls` key when none are left). `None` when the message cannot be kept.
 fn repair_assistant(mut m: Value) -> Option<Value> {
+    // Old or imported histories may contain unscoped provider fields. Only the provenance-tagged
+    // replay envelope is safe to send after switching providers or models.
+    strip_reasoning(&mut m);
     let obj = m.as_object_mut()?;
     let content_ok = match obj.get("content") {
         None | Some(Value::Null) | Some(Value::String(_)) => true,
@@ -411,6 +415,25 @@ mod tests {
         assert!(same[2].get(REPLAY_KEY).is_none());
         assert!(send(Some("other"))[2].get("reasoning_content").is_none());
         assert!(send(None)[2].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn restored_unscoped_reasoning_never_leaks_to_a_different_model() {
+        let history = History::from_messages(vec![json!({"role":"assistant", "content":"answer",
+            "reasoning_content":"old private reasoning", "reasoning_details":[{"signature":"old"}]})]);
+        let wire = history.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), Some("new-model"));
+        assert!(wire[1].get("reasoning_content").is_none());
+        assert!(wire[1].get("reasoning_details").is_none());
+        assert!(history.snapshot()[0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn replay_envelopes_on_non_assistant_messages_are_never_sent() {
+        let history = History::from_messages(vec![json!({"role":"user", "content":"hello", (REPLAY_KEY): {
+            "origin":"same", "fields":{"reasoning_content":"injected"}}})]);
+        let wire = history.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), Some("same"));
+        assert!(wire[1].get("reasoning_content").is_none());
+        assert!(wire[1].get(REPLAY_KEY).is_none());
     }
 
     fn call(id: &str) -> Value {

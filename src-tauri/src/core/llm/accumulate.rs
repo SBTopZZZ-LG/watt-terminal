@@ -131,7 +131,16 @@ fn merge_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
         Some("reasoning.summary") => "summary",
         _ => { details.push(detail.clone()); return; }
     };
-    let previous = details.last_mut().filter(|p| p.get("type") == detail.get("type") && p.get("index") == detail.get("index") && (p.get("id").is_none_or(Value::is_null) || detail.get("id").is_none_or(Value::is_null) || p.get("id") == detail.get("id")));
+    // Some providers omit identifiers on later fragments. Match them unless both fragments identify
+    // different blocks; different non-null signatures likewise denote distinct signed blocks.
+    let compatible = |a: &Value, b: &Value, key: &str| {
+        let left = a.get(key).filter(|v| !v.is_null());
+        let right = b.get(key).filter(|v| !v.is_null());
+        left.is_none() || right.is_none() || left == right
+    };
+    let previous = details.last_mut().filter(|p| p.get("type") == detail.get("type")
+        && compatible(p, detail, "index") && compatible(p, detail, "id")
+        && compatible(p, detail, "signature") && compatible(p, detail, "format"));
     let Some(previous) = previous.and_then(Value::as_object_mut) else { details.push(detail.clone()); return };
     if let Some(incoming) = detail.as_object() {
         for (key, value) in incoming {
@@ -254,6 +263,23 @@ mod tests {
             {"type":"reasoning.text", "index":1, "text":"Second", "signature":"sig1"},
             {"type":"reasoning.encrypted", "index":2, "data":"opaque"}
         ]));
+    }
+
+    #[test]
+    fn fragments_without_identifiers_join_but_distinct_signed_blocks_do_not() {
+        let mut details = Vec::new();
+        for detail in [
+            json!({"type":"reasoning.text", "index":0, "id":"a", "text":"plan "}),
+            json!({"type":"reasoning.text", "text":"continued"}),
+            json!({"type":"reasoning.text", "signature":"sig-a"}),
+            json!({"type":"reasoning.text", "index":1, "id":"b", "text":"next", "signature":"sig-b"}),
+        ] {
+            merge_reasoning_detail(&mut details, &detail);
+        }
+        assert_eq!(details, vec![
+            json!({"type":"reasoning.text", "index":0, "id":"a", "text":"plan continued", "signature":"sig-a"}),
+            json!({"type":"reasoning.text", "index":1, "id":"b", "text":"next", "signature":"sig-b"}),
+        ]);
     }
 
     /// Runs a recorded SSE body through the framer and the accumulator, the same way the client does.
