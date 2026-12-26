@@ -6,6 +6,7 @@ import { shortcutLabel } from '../lib/platform';
 interface WorkspaceProps {
   ref?: Ref<HTMLDivElement>;
   dock: Dock;
+  fullscreen?: boolean;
   terminal: ReactNode;
   divider: ReactNode;
   panel: ReactNode;
@@ -17,9 +18,9 @@ interface WorkspaceProps {
  * recreated. The dock only sets the class, and App.css turns it into the flex direction (row for right, row-reverse for
  * left), so the panel sits before the terminal on screen for left.
  */
-export function Workspace({ ref, dock, terminal, divider, panel }: WorkspaceProps) {
+export function Workspace({ ref, dock, fullscreen = false, terminal, divider, panel }: WorkspaceProps) {
   return (
-    <div className={`workspace dock-${dock}`} ref={ref}>
+    <div className={`workspace dock-${dock}${fullscreen ? ' chat-fullscreen' : ''}`} ref={ref}>
       {terminal}
       {divider}
       {panel}

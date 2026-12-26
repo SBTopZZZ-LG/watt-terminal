@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { EMPTY_TRANSCRIPT, transcriptReducer } from '../lib/transcript';
 import type { TranscriptAction } from '../lib/transcript';
@@ -26,6 +26,17 @@ const done: TranscriptAction = { type: 'agent_event', event: { type: 'done' } };
 const text = (t: string): TranscriptAction => ({ type: 'agent_event', event: { type: 'text', text: t } });
 
 const COPY = 'aria-label="Copy as Markdown"';
+
+it('colors the thinking activity before any reasoning tokens arrive', () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(41_000);
+    const html = renderToStaticMarkup(<Transcript items={[]} busy thinking thinkingStartedAt={1000} open onToggle={() => {}} onApprove={() => {}} onAnswerQuestions={() => {}} onNewConversation={() => {}} />);
+    expect(html).toContain('agent-activity-row has-tone');
+    expect(html).toContain('animation-delay:-40000ms;animation-play-state:running');
+    expect(html).toContain('Thinking');
+  } finally { vi.useRealTimers(); }
+});
 
 describe('Transcript: copy button', () => {
   it('is not shown while the agent message is still streaming', () => {

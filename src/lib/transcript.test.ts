@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activityLabel, approvalTitle, EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, MAX_ITEMS, REDO_NOTE, TRIM_NOTE, transcriptReducer } from './transcript';
+import { activityLabel, approvalTitle, EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, MAX_ITEMS, TRIM_NOTE, transcriptReducer } from './transcript';
 import { itemsFromMessages } from './historyView';
 import { APPROVAL_WINDOW_MS } from './approvalTime';
 import type { ChatMessage, QuestionSpec } from './types';
@@ -1017,6 +1017,14 @@ describe('transcriptReducer: reasoning', () => {
   const reasoning = (text: string, at?: number): TranscriptAction => ({ type: 'agent_event', event: { type: 'reasoning_delta', text }, at });
   const textAt = (text: string, at: number): TranscriptAction => ({ type: 'agent_event', event: { type: 'text_delta', text }, at });
 
+  it('times the activity and reasoning from the start of thinking, including before the first token', () => {
+    const start: TranscriptAction = { type: 'agent_event', event: { type: 'thinking', active: true }, at: 1000 };
+    expect(run([start]).thinkingStartedAt).toBe(1000);
+    const t = run([start, reasoning('Reasoning', 41_000), { type: 'agent_event', event: { type: 'done' }, at: 61_000 }]);
+    expect(t.items[0]).toMatchObject({ startedAt: 1000, endedAt: 61_000, streaming: false });
+    expect(t.thinking).toBe(false);
+  });
+
   it('reasoning deltas accumulate into one open thinking block, timed from its first delta', () => {
     const t = run([reasoning('Let me ', 100), reasoning('think.', 200)]);
     expect(t.items).toHaveLength(1);
@@ -1089,10 +1097,10 @@ describe('transcriptReducer: reply_discarded', () => {
   const discarded: TranscriptAction = { type: 'agent_event', event: { type: 'reply_discarded' } };
   const reply = (text: string): TranscriptAction => ({ type: 'agent_event', event: { type: 'text', text } });
 
-  it('removes the streamed text of the call on screen, adds the muted note, and clears thinking', () => {
+  it('removes the streamed text silently and clears thinking', () => {
     const t = run([thinking(true), delta('Let me '), delta('check'), discarded]);
     expect(t.items.some((i) => i.kind === 'agent')).toBe(false);
-    expect(t.items[t.items.length - 1]).toMatchObject({ kind: 'notice', text: REDO_NOTE, muted: true });
+    expect(t.items).toEqual([]);
     expect(t.thinking).toBe(false);
   });
 
@@ -1105,13 +1113,13 @@ describe('transcriptReducer: reply_discarded', () => {
       delta('Let me check'),
       discarded,
     ]);
-    expect(t.items.map((i) => i.kind)).toEqual(['agent', 'tool', 'notice']);
+    expect(t.items.map((i) => i.kind)).toEqual(['agent', 'tool']);
     expect(t.items[0]).toMatchObject({ kind: 'agent', text: 'Earlier answer.' });
   });
 
   it('removes the call\'s thinking when the reply was not streamed', () => {
     const t = run([thinking(true), { type: 'agent_event', event: { type: 'reasoning_delta', text: 'Hmm' } }, reply('Done.'), discarded]);
-    expect(t.items.map((i) => i.kind)).toEqual(['notice']);
+    expect(t.items.map((i) => i.kind)).toEqual([]);
   });
 
   it('a redone call shows only its own text', () => {
@@ -1219,7 +1227,7 @@ describe('transcriptReducer: paged conversations', () => {
       shown,
     );
     expect(textsOf(t.items)).not.toContain('draft');
-    expect(t.items).toHaveLength(shown.items.length + 1);
+    expect(t.items).toHaveLength(shown.items.length);
     expect(t.items[0]).toBe(shown.items[0]);
   });
 

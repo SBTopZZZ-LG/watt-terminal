@@ -573,7 +573,7 @@ export function InputBar(props: Props) {
 
   function onKeyDown(e: ReactKeyboardEvent<HTMLTextAreaElement>) {
     // Locked: no key acts here (the field used to be disabled, which took its keys too). Focus stays, the keys do nothing.
-    if (props.locked || e.nativeEvent.isComposing) {
+    if (props.locked || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
       return;
     }
     // The menu first: plain keys move, accept or dismiss it. A Ctrl/Meta/Alt chord is not the menu's: it falls

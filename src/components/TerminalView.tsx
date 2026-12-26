@@ -132,6 +132,7 @@ export function TerminalView({ controller, active, keysToPty, inputState, onInpu
     let fitTimer: ReturnType<typeof setTimeout> | undefined;
     let checkTimer: ReturnType<typeof setTimeout> | undefined;
     const checkOverflow = createOverflowGuard({
+      enabled: () => !controller.fitToContainer.isPaused(),
       measure: () => controller.measureGrid(),
       refit: () => controller.fitToContainer(),
       onGiveUp: (m) => console.warn('terminal grid still wider than its container after refits', m),

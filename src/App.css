@@ -928,12 +928,58 @@ a {
  * .xterm-rows and the window may clip the glyph overflow (see the CLIPPING GUARD note at .term-host .xterm-rows).
  */
 .workspace {
+  position: relative;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
 }
+
+/* Keep the terminal mounted behind the chat. Its fitter is paused before this overlay opens. */
+.workspace.chat-fullscreen > .terminal-area { visibility: hidden; }
+.workspace.chat-fullscreen > .panel-divider { visibility: hidden; }
+.workspace.chat-fullscreen > .agent-panel {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  z-index: 2;
+  background: var(--panel);
+}
+.workspace.chat-fullscreen .agent-panel > .transcript {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.workspace.chat-fullscreen .transcript-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  padding-left: max(24px, calc((100% - 900px) / 2));
+  padding-right: max(24px, calc((100% - 900px) / 2));
+}
+.workspace.chat-fullscreen .agent-panel > .bar,
+.workspace.chat-fullscreen .agent-panel > .todo-panel,
+.workspace.chat-fullscreen .agent-panel > .context-meter-wrap {
+  width: min(100%, 900px);
+  align-self: center;
+}
+
+.transcript-fullscreen {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px dashed transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.transcript-fullscreen:hover { color: var(--accent); border-color: var(--rule); }
+.transcript-fullscreen:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
 
 .workspace.dock-right {
   flex-direction: row;
@@ -1430,6 +1476,13 @@ a {
   margin: 4px 0;
   color: var(--muted);
   font-size: 12px;
+}
+
+.thinking.has-tone, .agent-activity-row.has-tone { animation: reasoning-tone 90s linear both; }
+@keyframes reasoning-tone {
+  0% { color: var(--muted); }
+  33% { color: var(--accent); }
+  100% { color: var(--warn); }
 }
 
 .thinking-head {
