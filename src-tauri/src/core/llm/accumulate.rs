@@ -5,9 +5,7 @@
 //! non-empty; `finish_reason` is recorded but not trusted for that decision.
 //!
 //! Reasoning text is read from `reasoning_content` or `reasoning` (plain strings, whichever is non-empty).
-//! `reasoning_details` is NOT reconstructed: providers send it as per-delta fragments, and v1 does not echo
-//! reasoning back to the model (see the POC results). The raw message for a stream is rebuilt here, not
-//! copied from the provider.
+//! Structured reasoning deltas are reassembled for provider replay as well as the visible reasoning text.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +17,7 @@ use super::{provider_error, AssistantReply, Delta, LlmError, ToolCall, Usage};
 pub struct Accumulator {
     text: String,
     reasoning: String,
+    reasoning_details: Vec<Value>,
     calls: BTreeMap<u64, PartialCall>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -44,6 +43,11 @@ impl Accumulator {
         // Guarded: the usage-only final chunk may have an empty `choices` array.
         if let Some(choice) = first_choice(chunk) {
             if let Some(delta) = choice.get("delta") {
+                if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+                    for detail in details {
+                        merge_reasoning_detail(&mut self.reasoning_details, detail);
+                    }
+                }
                 // A provider can put the end of reasoning and the first answer text in the same chunk.
                 // Emit the reasoning first without reordering deltas from separate chunks.
                 if let Some(reasoning) = reasoning_piece(delta) {
@@ -105,6 +109,9 @@ impl Accumulator {
         if !self.reasoning.is_empty() {
             raw["reasoning_content"] = Value::String(self.reasoning.clone());
         }
+        if !self.reasoning_details.is_empty() {
+            raw["reasoning_details"] = Value::Array(self.reasoning_details);
+        }
         Ok(AssistantReply {
             raw,
             text: self.text,
@@ -113,6 +120,30 @@ impl Accumulator {
             finish_reason: self.finish_reason,
             usage: self.usage,
         })
+    }
+}
+
+/// Text and summary fragments for the same block are joined; encrypted blocks stay opaque and separate.
+fn merge_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
+    let kind = detail.get("type").and_then(Value::as_str);
+    let field = match kind {
+        Some("reasoning.text") => "text",
+        Some("reasoning.summary") => "summary",
+        _ => { details.push(detail.clone()); return; }
+    };
+    let previous = details.last_mut().filter(|p| p.get("type") == detail.get("type") && p.get("index") == detail.get("index") && (p.get("id").is_none_or(Value::is_null) || detail.get("id").is_none_or(Value::is_null) || p.get("id") == detail.get("id")));
+    let Some(previous) = previous.and_then(Value::as_object_mut) else { details.push(detail.clone()); return };
+    if let Some(incoming) = detail.as_object() {
+        for (key, value) in incoming {
+            if key == field {
+                if let Some(fragment) = value.as_str() {
+                    let text = previous.entry(key.clone()).or_insert_with(|| Value::String(String::new()));
+                    if let Some(text) = text.as_str() { *previous.get_mut(key).unwrap() = Value::String(format!("{text}{fragment}")); }
+                }
+            } else if !value.is_null() {
+                previous.insert(key.clone(), value.clone());
+            }
+        }
     }
 }
 
@@ -204,6 +235,26 @@ mod tests {
     use super::*;
     use crate::core::llm::MAX_SSE_LINE_BYTES;
     use crate::core::llm::sse::SseParser;
+
+    #[test]
+    fn streamed_reasoning_details_preserve_blocks_and_signatures() {
+        let mut acc = Accumulator::new();
+        let mut deltas = Vec::new();
+        for detail in [
+            json!({"type":"reasoning.text", "index":0, "text":"First ", "signature":null}),
+            json!({"type":"reasoning.text", "index":0, "text":"thought", "signature":"sig0"}),
+            json!({"type":"reasoning.text", "index":1, "text":"Second", "signature":"sig1"}),
+            json!({"type":"reasoning.encrypted", "index":2, "data":"opaque"}),
+        ] {
+            acc.push_chunk(&json!({"choices":[{"delta":{"reasoning_details":[detail]}}]}), &mut deltas).unwrap();
+        }
+        let reply = acc.finish().unwrap();
+        assert_eq!(reply.raw["reasoning_details"], json!([
+            {"type":"reasoning.text", "index":0, "text":"First thought", "signature":"sig0"},
+            {"type":"reasoning.text", "index":1, "text":"Second", "signature":"sig1"},
+            {"type":"reasoning.encrypted", "index":2, "data":"opaque"}
+        ]));
+    }
 
     /// Runs a recorded SSE body through the framer and the accumulator, the same way the client does.
     fn accumulate_sse(raw: &str) -> (AssistantReply, Vec<Delta>) {
