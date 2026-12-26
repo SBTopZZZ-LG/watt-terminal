@@ -21,7 +21,31 @@ defaults:
     shell: bash
 
 jobs:
+  scope:
+    name: CI change scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_checks: ${{ steps.scope.outputs.run_checks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test CI scope policy
+        run: node --test scripts/ci-scope.check.mjs
+      - name: Classify changed files
+        id: scope
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/ci-scope.mjs
+
   frontend:
+    needs: scope
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -30,22 +54,41 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
+      - name: Validate CI scope
+        if: ${{ !cancelled() }}
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_CHECKS: ${{ needs.scope.outputs.run_checks }}
+        run: |
+          if [[ "$SCOPE_RESULT" != success || ( "$RUN_CHECKS" != true && "$RUN_CHECKS" != false ) ]]; then
+            echo "CI scope failed or returned an invalid result."
+            exit 1
+          fi
+          echo "Run full checks: $RUN_CHECKS"
       - uses: actions/checkout@v4
+        if: needs.scope.outputs.run_checks == 'true'
 
       - uses: actions/setup-node@v4
+        if: needs.scope.outputs.run_checks == 'true'
         with:
           node-version: 22
           cache: npm
 
       - run: npm ci
+        if: needs.scope.outputs.run_checks == 'true'
 
       - run: npx tsc --noEmit
+        if: needs.scope.outputs.run_checks == 'true'
 
       - run: npm test
+        if: needs.scope.outputs.run_checks == 'true'
 
       - run: npm run build
+        if: needs.scope.outputs.run_checks == 'true'
 
   backend:
+    needs: scope
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,12 +97,24 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
+      - name: Validate CI scope
+        if: ${{ !cancelled() }}
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_CHECKS: ${{ needs.scope.outputs.run_checks }}
+        run: |
+          if [[ "$SCOPE_RESULT" != success || ( "$RUN_CHECKS" != true && "$RUN_CHECKS" != false ) ]]; then
+            echo "CI scope failed or returned an invalid result."
+            exit 1
+          fi
+          echo "Run full checks: $RUN_CHECKS"
       - uses: actions/checkout@v4
+        if: needs.scope.outputs.run_checks == 'true'
 
       # Tauri's Linux build dependencies. zsh is needed by the unix-only zsh tests.
       # libdbus-1-dev is needed by libdbus-sys (pkg-config), pulled in through keyring.
       - name: Linux packages (Tauri, libdbus, zsh)
-        if: runner.os == 'Linux'
+        if: needs.scope.outputs.run_checks == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev zsh
@@ -67,29 +122,35 @@ jobs:
       # tauri::generate_context needs ../dist (tauri.conf.json frontendDist),
       # which is gitignored, so build the frontend before any cargo step.
       - uses: actions/setup-node@v4
+        if: needs.scope.outputs.run_checks == 'true'
         with:
           node-version: 22
           cache: npm
 
       - run: npm ci
+        if: needs.scope.outputs.run_checks == 'true'
 
       - run: npm run build
+        if: needs.scope.outputs.run_checks == 'true'
 
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.scope.outputs.run_checks == 'true'
         with:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        if: needs.scope.outputs.run_checks == 'true'
         with:
           workspaces: src-tauri
 
       - name: Clippy (warnings are errors)
+        if: needs.scope.outputs.run_checks == 'true'
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
 
       # Diagnostics only (no behaviour change): the zsh and OS the Linux runner has, to compare with the Debian container.
       - name: Linux diagnostics (zsh, OS)
-        if: runner.os == 'Linux'
+        if: needs.scope.outputs.run_checks == 'true' && runner.os == 'Linux'
         run: |
           zsh --version
           which zsh
@@ -105,7 +166,7 @@ jobs:
       # Remove group/other write, and hand paths owned by neither root nor the runner user to root.
       # Never fails the job: whatever is still insecure is printed at the end.
       - name: Make zsh completion directories secure (Linux)
-        if: runner.os == 'Linux'
+        if: needs.scope.outputs.run_checks == 'true' && runner.os == 'Linux'
         run: |
           list() { zsh -fc 'autoload -U compaudit; compaudit' 2>/dev/null || true; }
           list | xargs -r -d '\n' sudo chmod go-w -- || true
@@ -119,35 +180,56 @@ jobs:
           list
 
       - name: Cargo tests
+        if: needs.scope.outputs.run_checks == 'true'
         working-directory: src-tauri
         run: cargo test --no-fail-fast
 
   # Clean Debian bookworm with zsh 5.9, independent of the runner image. The Rust build needs ../dist,
   # so the frontend is built on the host first. The container steps are in scripts/test-all.mjs.
   linux-docker:
+    needs: scope
+    if: ${{ !cancelled() }}
     name: linux-docker (Debian bookworm)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Validate CI scope
+        if: ${{ !cancelled() }}
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_CHECKS: ${{ needs.scope.outputs.run_checks }}
+        run: |
+          if [[ "$SCOPE_RESULT" != success || ( "$RUN_CHECKS" != true && "$RUN_CHECKS" != false ) ]]; then
+            echo "CI scope failed or returned an invalid result."
+            exit 1
+          fi
+          echo "Run full checks: $RUN_CHECKS"
       - uses: actions/checkout@v4
+        if: needs.scope.outputs.run_checks == 'true'
 
       - uses: actions/setup-node@v4
+        if: needs.scope.outputs.run_checks == 'true'
         with:
           node-version: 22
           cache: npm
 
       - run: npm ci
+        if: needs.scope.outputs.run_checks == 'true'
 
       - run: npm run build
+        if: needs.scope.outputs.run_checks == 'true'
 
       # Refresh the floating Debian packages and Rust stable toolchain weekly.
       - name: Cache period
+        if: needs.scope.outputs.run_checks == 'true'
         id: docker-cache-period
         run: echo "week=$(date -u +%G%V)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
+        if: needs.scope.outputs.run_checks == 'true'
 
       - name: Build Debian test image
+        if: needs.scope.outputs.run_checks == 'true'
         uses: docker/build-push-action@v6
         with:
           context: ci/linux
@@ -157,10 +239,12 @@ jobs:
           cache-to: type=gha,scope=watt-bookworm-${{ steps.docker-cache-period.outputs.week }},mode=max,ignore-error=true
 
       - name: Identify Rust toolchain
+        if: needs.scope.outputs.run_checks == 'true'
         id: docker-rust
         run: echo "hash=$(docker run --rm watt-ci-linux:bookworm rustc -vV | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Restore container Cargo cache
+        if: needs.scope.outputs.run_checks == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -170,6 +254,7 @@ jobs:
 
       # Restored files belong to the runner, but Cargo needs the container user to own them.
       - name: Prepare container cache permissions
+        if: needs.scope.outputs.run_checks == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/watt-ci-cache/registry" "$RUNNER_TEMP/watt-ci-cache/target"
           uid=$(docker run --rm watt-ci-linux:bookworm id -u)
@@ -177,19 +262,21 @@ jobs:
           sudo chown -R "$uid:$gid" "$RUNNER_TEMP/watt-ci-cache"
 
       - name: Docker clippy and cargo test
+        if: needs.scope.outputs.run_checks == 'true'
         env:
           WATT_CI_CACHE_DIR: ${{ runner.temp }}/watt-ci-cache
         run: node scripts/test-all.mjs --docker --only=docker-test
 
       # Cargo creates private lock files as the container user; the runner must read them to save the cache.
       - name: Make Cargo cache readable
+        if: needs.scope.outputs.run_checks == 'true'
         run: sudo chmod -R a+rX "$RUNNER_TEMP/watt-ci-cache"
 
   # Release pipeline. Runs only on pushes to main, after all checks pass.
   # package.json is the version source; tauri.conf.json and Cargo.toml must match.
   # When the v<version> tag already exists the build is skipped.
   version:
-    needs: [frontend, backend, linux-docker]
+    needs: [scope, frontend, backend, linux-docker]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -215,6 +302,10 @@ jobs:
             SHOULD_BUILD=false
           else
             SHOULD_BUILD=true
+          fi
+          if [ "$SHOULD_BUILD" = true ] && [ '${{ needs.scope.outputs.run_checks }}' != true ]; then
+            echo "Cannot release an untagged version without the full CI checks."
+            exit 1
           fi
           echo "version=$VERSION" >>"$GITHUB_OUTPUT"
           echo "tag=$TAG" >>"$GITHUB_OUTPUT"

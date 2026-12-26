@@ -1,0 +1,8 @@
+# Exact repository paths, or directory prefixes ending in /. Only add files
+# that cannot affect app behavior, builds, tests, CI, or release behavior.
+# New and unlisted paths always run the full checks. Policy and CI changes
+# themselves always run the full checks, even if listed here.
+.github/pull_request_template.md
+README.md
+THIRD_PARTY_NOTICES.md
+LICENSE
