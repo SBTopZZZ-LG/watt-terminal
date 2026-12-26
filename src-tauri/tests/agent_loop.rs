@@ -554,6 +554,29 @@ fn reasoning_deltas(events: &[AgentEvent]) -> Vec<String> {
 }
 
 #[test]
+fn mixed_stream_chunk_emits_reasoning_before_answer_and_preserves_history() {
+    let sse = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Re\",\"reasoning_content\":\"Plan the response.\"}}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"con done.\"}}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n";
+    let provider = serve(vec![Script::sse(sse)]);
+    let conv = Conversation::new().unwrap();
+    let mut agent = agent_for(&settings(&provider.url, true), &conv, Arc::new(TurnCancel::new()));
+    let events = turn(&mut agent, &FakeTools::default(), &no_gate(), "hi");
+    let pieces: Vec<_> = events.iter().filter_map(|e| match e {
+        AgentEvent::TextDelta { text } => Some(("text", text.as_str())),
+        AgentEvent::ReasoningDelta { text } => Some(("reasoning", text.as_str())),
+        _ => None,
+    }).collect();
+    assert_eq!(pieces, [("reasoning", "Plan the response."), ("text", "Re"), ("text", "con done.")]);
+    let messages = stored_raw(&conv.history());
+    let answer = messages.last().unwrap();
+    assert_eq!(answer["content"], "Recon done.");
+    assert_eq!(answer[REASONING_KEY], "Plan the response.");
+}
+
+#[test]
 fn streamed_reasoning_comes_before_the_answer_and_keeps_thinking_active() {
     let sse = "\
 data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Let me \"}}]}\n\n\

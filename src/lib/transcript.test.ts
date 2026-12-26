@@ -1017,6 +1017,12 @@ describe('transcriptReducer: reasoning', () => {
   const reasoning = (text: string, at?: number): TranscriptAction => ({ type: 'agent_event', event: { type: 'reasoning_delta', text }, at });
   const textAt = (text: string, at: number): TranscriptAction => ({ type: 'agent_event', event: { type: 'text_delta', text }, at });
 
+  it('keeps the answer in one message when mixed-chunk reasoning arrives before its text', () => {
+    const t = run([thinking(true), reasoning('Plan the response.', 100), textAt('Re', 200), textAt('con done.', 300), done]);
+    expect(t.items.map((i) => i.kind)).toEqual(['thinking', 'agent']);
+    expect(t.items[1]).toMatchObject({ kind: 'agent', text: 'Recon done.', streaming: false });
+  });
+
   it('times the activity and reasoning from the start of thinking, including before the first token', () => {
     const start: TranscriptAction = { type: 'agent_event', event: { type: 'thinking', active: true }, at: 1000 };
     expect(run([start]).thinkingStartedAt).toBe(1000);

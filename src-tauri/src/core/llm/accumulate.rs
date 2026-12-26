@@ -44,13 +44,15 @@ impl Accumulator {
         // Guarded: the usage-only final chunk may have an empty `choices` array.
         if let Some(choice) = first_choice(chunk) {
             if let Some(delta) = choice.get("delta") {
-                if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.text.push_str(text);
-                    out.push(Delta::Text(text.to_string()));
-                }
+                // A provider can put the end of reasoning and the first answer text in the same chunk.
+                // Emit the reasoning first without reordering deltas from separate chunks.
                 if let Some(reasoning) = reasoning_piece(delta) {
                     self.reasoning.push_str(reasoning);
                     out.push(Delta::Reasoning(reasoning.to_string()));
+                }
+                if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.text.push_str(text);
+                    out.push(Delta::Text(text.to_string()));
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for (pos, tc) in calls.iter().enumerate() {
@@ -222,6 +224,32 @@ mod tests {
 
     fn chunk(json_text: &str) -> Value {
         serde_json::from_str(json_text).expect("test chunk is JSON")
+    }
+
+    #[test]
+    fn mixed_reasoning_and_text_emit_reasoning_first_for_both_field_names() {
+        for delta in [json!({"content": "Re", "reasoning_content": "plan"}), json!({"content": "Re", "reasoning": "plan"})] {
+            let mut acc = Accumulator::new();
+            let mut out = Vec::new();
+            acc.push_chunk(&json!({"choices": [{"delta": delta}]}), &mut out).unwrap();
+            acc.push_chunk(&json!({"choices": [{"delta": {"content": "con done."}}]}), &mut out).unwrap();
+            assert_eq!(out, [Delta::Reasoning("plan".into()), Delta::Text("Re".into()), Delta::Text("con done.".into())]);
+            let reply = acc.finish().unwrap();
+            assert_eq!(reply.text, "Recon done.");
+            assert_eq!(reply.reasoning, "plan");
+            assert_eq!(reply.raw["content"], "Recon done.");
+            assert_eq!(reply.raw["reasoning_content"], "plan");
+        }
+    }
+
+    #[test]
+    fn separate_chunks_keep_their_original_interleaving() {
+        let mut acc = Accumulator::new();
+        let mut out = Vec::new();
+        for delta in [json!({"content": "a"}), json!({"reasoning_content": "b"}), json!({"content": "c"})] {
+            acc.push_chunk(&json!({"choices": [{"delta": delta}]}), &mut out).unwrap();
+        }
+        assert_eq!(out, [Delta::Text("a".into()), Delta::Reasoning("b".into()), Delta::Text("c".into())]);
     }
 
     #[test]
