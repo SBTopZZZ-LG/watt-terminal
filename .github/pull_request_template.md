@@ -1,108 +1,92 @@
-Fill every section with concrete facts. Use `None` only when it is true. Update this description after every review round so it matches the final diff; `main` accepts only PRs with required CI green and all review threads resolved. No placeholders, assumptions, or unverified claims.
+Fill each field with concrete, verified facts. Use `None` only when true, and `Not assessed` when something was not checked. Replace empty table rows with findings or `None` as directed. Update after every review round so the description matches the final diff. `main` accepts only PRs with required CI green and all review threads resolved.
 
-## What it brings
+## Summary
 
-<!-- Outcome, problem solved, why now. Link the issue if any: Fixes #… / Refs #… or None. -->
+- **Outcome and why:**
+- **Issue:** Fixes / Refs / None
+- **Changes:** <!-- Group user-visible changes, architecture, settings/tools/context and migrations. Name the files or mechanisms. -->
+- **Out of scope:** <!-- Adjacent work deliberately left out, and where it could go later. -->
 
-## What it changes
+## Dependencies
 
-<!-- Group by area: user-visible changes, architecture, settings/tools/context, migrations. Name the files/mechanisms that changed. -->
--
+<!-- List additions, removals, upgrades and downgrades, including relevant transitive or lockfile-only changes. If none, replace the table with `None`. -->
 
-## Out of scope / deliberately not changed
+| Dependency | Change (old → new version) | Why |
+| --- | --- | --- |
+| | | |
 
-<!-- Adjacent work intentionally left out, and where it could go later. None only if truly nothing adjacent was considered. -->
+## Dependency vulnerabilities
 
--
+<!-- Record reported critical, high and medium dependency vulnerabilities, even when a fix is outside this PR. Use an advisory link or ID. Do not claim `None` if vulnerabilities were not assessed. -->
+
+- **Assessment:** <!-- Sources/tools checked, date, and scope; or `Not assessed` with why. -->
+- **Findings:** <!-- If assessed and no matching findings, replace the table with `None`. If not assessed, replace it with `Not assessed`. -->
+
+| Severity | Dependency and affected version | Advisory | Status | Next action |
+| --- | --- | --- | --- | --- |
+| | | | | |
 
 ## Verification
 
-### Automated retests
-
-<!-- Exact commands run locally and their real results (pass/fail, counts). Then the CI summary once it has run; never claim a check passed without seeing it. -->
-
--
-- CI: <!-- e.g. frontend/backend × macOS/Windows/Ubuntu, linux-docker — pending / green / failed (name the check) -->
-
-### Manual checks
-
-<!-- What was manually checked in the running app, vs what still needs a reviewer/user manual check. Call out platform UI, WebKit/WKWebView vs Chromium, window sizes, hooks/focus/scroll/layout that vitest cannot cover. -->
-
-Done:
--
-
-Still needs reviewer/user manual check:
--
-
-### Not verified / skipped
-
-<!-- Explicit list, or None. Say why each was skipped. -->
-
--
+- **Automated:** <!-- List each exact local command with its real result, including counts where useful. -->
+- **CI:** <!-- frontend/backend × macOS/Windows/Ubuntu, linux-docker: pending / green / failed (name the check). -->
+- **Manual checks done:**
+- **Manual checks still needed:** <!-- Call out platform UI, WebKit/WKWebView vs Chromium, window sizes, hooks/focus/scroll/layout that vitest cannot cover. -->
+- **Not verified / skipped and why:**
 
 ## CI and required checks
 
-<!-- CI impact on workflows, checks, and the `main` ruleset (`Protect main: PR + CI`) only — not the Verification summary above. Required contexts are the exact workflow/job `name:` values. Release-only jobs (`version`/`build`/`release`) skip on PRs and must not be added as required PR checks. Renaming/removing a required check without updating the ruleset can block merges or weaken the gate. -->
+<!-- This section covers workflow and ruleset impact, not the test summary above. Required contexts are exact workflow/job `name:` values. Release-only jobs (`version`/`build`/`release`) skip PRs and must not be required PR checks. -->
 
-- [ ] No workflow/check changes — why workflows, triggers, job names and gating logic are unaffected:
-- [ ] New workflow added — file/name; what it does and when it runs (PR / push to `main` / schedule / manual); PR-gating check? If yes: exact check name(s), and who updates/verifies the `main` ruleset. If no: why no ruleset change is needed (e.g. release-only/scheduled/informational):
-- [ ] Existing workflow changed — which file and what changed; check names added/renamed/removed (old → new) and why; `main` ruleset update needed? If yes: exact old → new contexts, and who applies/verifies. If no: why not:
-- Release jobs (`version` / `build` / `release`) affected: how, or why not:
-- Ruleset/check-name verification performed (API/GitHub settings) after any required change:
+- [ ] **No workflow/check changes:** <!-- Explain why triggers, job names and gating are unaffected. -->
+- [ ] **New workflow:** <!-- File/name, purpose, when it runs (PR / push to `main` / schedule / manual), and whether it gates PRs. If it gates PRs, give exact check names and who updates/verifies the `main` ruleset; otherwise explain why no ruleset change is needed. -->
+- [ ] **Existing workflow changed:** <!-- File, changes and check names added/renamed/removed (old → new), with reasons. Does the `main` ruleset need updating? If so, give exact old → new contexts and who applies/verifies; otherwise explain why not. -->
+- **Release jobs affected:** <!-- How, or why not. -->
+- **Ruleset/check-name verification:** <!-- API/GitHub settings verification after any required change, or why not needed. -->
 
-## Watt built-in skills
+### CI skip allowlist
 
-Any change to UI labels, settings, shortcuts, tabs/chats behaviour, tools, approval/context behaviour, limitations, or agent-visible state may need `src-tauri/src/core/skills/builtin/*.md` and the `state.rs` allowlist updated; `src/lib/builtinSkill.test.ts` guards curly-quoted labels against `src/`. If not needed, state why the change is irrelevant to the agent's cheatsheet/state.
+<!-- `ci/ci-skip-paths.txt` lists exact paths or directory prefixes ending in `/`. New/unlisted paths run full CI. Policy, selector and workflow changes always run full CI. -->
 
-- [ ] Built-in skill updated (`builtin/*.md` and/or `state.rs` allowlist) — files:
-- [ ] Not needed — why:
+- **Allowlist change:** <!-- Added/removed paths, or None. -->
+- **Why safe:** <!-- Why each added path cannot affect the app, builds, tests, CI or releases; or Not applicable. -->
+- **Expected CI scope and verification:** <!-- Documentation-only and mixed changes; test commands/results, or Not applicable. -->
 
-Notes/verification:
+## Product, docs and release assets
 
-## Docs and release assets
-
-- [ ] `README.md` updated (behaviour, setup, or usage changed) — what:
-- [ ] Not needed — why:
-- [ ] `assets/screenshot.png` refreshed (main UI changed)
-- [ ] Screenshot not refreshed — why:
-
-Notes:
+- **Built-in skill:** <!-- Update `src-tauri/src/core/skills/builtin/*.md` and/or the `state.rs` allowlist for relevant UI labels, settings, shortcuts, tabs/chats, tools, approval/context behavior, limitations or agent-visible state. Name files, or explain why not needed. `src/lib/builtinSkill.test.ts` guards curly-quoted labels. -->
+- **README:** <!-- What changed, or why no update is needed. -->
+- **Screenshot:** <!-- Refresh `assets/screenshot.png` when the main UI changes; otherwise explain why not. -->
+- **Notes / verification:**
 
 ## Versioning
 
-Pick one; justify it. Versions currently stay 0.x (no v1 yet), so pick patch/minor unless intentionally leaving 0.x. `package.json` is the source; `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and README's `Current version` must match it. Merging a bump to `main` triggers the CI release; an existing `v<version>` tag skips it.
+Pick one and justify it. Versions stay 0.x unless intentionally leaving 0.x. `package.json` is the source; `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and README's `Current version` must match. A bump merged to `main` triggers CI release; an existing `v<version>` tag skips it.
 
-- [ ] None — carried by release ... because:
-- [ ] Patch (`0.1.x`) — justification:
-- [ ] Minor (`0.x.0`) — justification:
-- [ ] Major (`1.0.0`) — justification:
+- [ ] **None:** carried by release ... because:
+- [ ] **Patch** (`0.1.x`):
+- [ ] **Minor** (`0.x.0`):
+- [ ] **Major** (`1.0.0`):
 
-If bumping, what else ships (unreleased commits since the last tag):
-
+- **If bumping, what else ships:** <!-- Unreleased commits since the last tag. -->
 - [ ] Version files and README `Current version` match
 
-## Code consistency
+## Code consistency and risks
 
-<!-- Name the nearest existing examples you followed. -->
-
-- [ ] Follows surrounding patterns/helpers and `AGENTS.md` invariants — nearest examples:
-- [ ] Tests next to changed logic (pure logic in `src/lib/` with colocated `*.test.ts`; components thin)
-- [ ] Cross-platform impact considered (macOS/Windows, WebKit/Chromium, Linux CI):
-- [ ] Existing assertions changed only for intended behaviour — which/why, or None:
-- [ ] No new dependency, and no check loosened to get green (or why, if either happened):
-- [ ] Deliberate deviations from surrounding patterns — list them and why, or None:
-
-## Caveats and follow-ups
-
-<!-- Known limitations, migration/rollback, security/privacy (secrets, permissions, file scope), deferred work. -->
-
-- Caveats/limitations:
-- Follow-ups:
-- Assumptions/open questions (write `None` if none):
+- **Existing patterns/helpers followed:** <!-- Name the nearest examples and relevant `AGENTS.md` invariants. -->
+- **Tests:** <!-- Tests next to changed logic; pure logic in `src/lib/` with colocated `*.test.ts`; components thin. Explain if not applicable. -->
+- **Cross-platform impact:** <!-- macOS/Windows, WebKit/Chromium, Linux CI. -->
+- **Existing assertions changed:** <!-- Which and why, or None. -->
+- **Checks loosened to get green:** <!-- Which and why, or None. -->
+- **Deliberate deviations:** <!-- From surrounding patterns, and why; or None. -->
+- **Caveats / limitations:** <!-- Include migration/rollback and security/privacy: secrets, permissions and file scope when relevant. -->
+- **Follow-ups:**
+- **Assumptions / open questions:** <!-- Write None if none. -->
 
 ## Reviewer checklist
 
-- [ ] Description matches the final diff: no stale claims, placeholders, or unresolved assumptions
-- [ ] Built-in skill, docs/screenshot, and version decisions justified above
+- [ ] Description matches the final diff: no stale claims, placeholders or unresolved assumptions
+- [ ] Dependency changes and reported vulnerabilities documented, with next actions
+- [ ] Built-in skill, docs/screenshot and version decisions justified
 - [ ] Test evidence is real; manual and unverified/skipped items are explicit
 - [ ] Required CI checks green and all review threads resolved
