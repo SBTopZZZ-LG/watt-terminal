@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { EMPTY_TRANSCRIPT, transcriptReducer } from '../lib/transcript';
 import type { TranscriptAction } from '../lib/transcript';
@@ -27,6 +27,17 @@ const text = (t: string): TranscriptAction => ({ type: 'agent_event', event: { t
 
 const COPY = 'aria-label="Copy as Markdown"';
 
+it('colors the thinking activity before any reasoning tokens arrive', () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(41_000);
+    const html = renderToStaticMarkup(<Transcript items={[]} busy thinking thinkingStartedAt={1000} open onToggle={() => {}} onApprove={() => {}} onAnswerQuestions={() => {}} onNewConversation={() => {}} />);
+    expect(html).toContain('agent-activity-row has-tone');
+    expect(html).toContain('animation-delay:-40000ms;animation-play-state:running');
+    expect(html).toContain('Thinking');
+  } finally { vi.useRealTimers(); }
+});
+
 describe('Transcript: copy button', () => {
   it('is not shown while the agent message is still streaming', () => {
     const html = render([delta('partial reply')]);
@@ -37,7 +48,7 @@ describe('Transcript: copy button', () => {
   it('is shown once the streamed message is complete', () => {
     const html = render([delta('full '), delta('reply'), done]);
     expect(html).toContain(COPY);
-    expect(html).toContain('title="Copy as Markdown"');
+    expect(html).toContain('data-tip="Copy as Markdown"');
   });
 
   it('is shown on a message that arrived as one text event', () => {
@@ -191,21 +202,21 @@ describe('Transcript: approval reasons', () => {
   it('an automatic run shows its reason in the label, and why in the tooltip', () => {
     const html = render(callAndResult('auto', 'rule'));
     expect(html).toContain('auto · rule');
-    expect(html).toContain('title="Ran without asking: an allow rule matches this command."');
+    expect(html).toContain('data-tip="Ran without asking: an allow rule matches this command."');
   });
 
   it('an approved call keeps the label "manual", and its tooltip says why it asked', () => {
     const html = render(callAndResult('manual', 'gate_chars'));
     expect(html).toContain('decision-manual');
     expect(html).not.toContain('manual · ');
-    expect(html).toContain('title="Asked because the command has a character outside letters, digits, spaces and _-./:=@+, so your rules do not apply to it."');
+    expect(html).toContain('data-tip="Asked because the command has a character outside letters, digits, spaces and _-./:=@+, so your rules do not apply to it."');
   });
 
   it('a call with no reason has the bare label and no tooltip', () => {
     const html = render(callAndResult('auto'));
     expect(html).toContain('decision-auto');
     expect(html).not.toContain('auto · ');
-    expect(html).not.toContain('title="Ran without');
+    expect(html).not.toContain('data-tip="Ran without');
   });
 
   it('the approval card says why it asks, in one muted line', () => {
@@ -378,7 +389,7 @@ describe('Transcript: attachments on a message the user sent', () => {
       },
     ]);
     expect(html).toContain('<div class="msg-attachments">');
-    expect(html).toContain(`<img class="msg-attach-thumb" src="${THUMB}" alt="shot.png" title="shot.png" draggable="false"/>`);
+    expect(html).toContain(`<img class="msg-attach-thumb" src="${THUMB}" alt="shot.png" data-tip="shot.png" draggable="false"/>`);
     expect(html).toContain('<span class="msg-attach-name" data-tip="notes.md" data-tip-clip="">notes.md</span><span class="msg-attach-size">300 B</span>');
     // The text comes first, then the attachments.
     expect(html.indexOf('what is in these')).toBeLessThan(html.indexOf('msg-attachments'));
@@ -419,7 +430,7 @@ describe('Transcript: attachments on a message the user sent', () => {
         ],
       },
     ]);
-    expect(html).toContain('<button type="button" class="msg-attach-open" aria-label="View shot.png">');
+    expect(html).toContain('<button type="button" class="msg-attach-open" aria-label="View shot.png" data-tip="shot.png">');
     expect(html).toContain('<button type="button" class="msg-attach-open" aria-label="View stored.jpg">');
     expect(html).not.toContain('aria-label="View gone.png"');
     expect(html).not.toContain('aria-label="View notes.md"');

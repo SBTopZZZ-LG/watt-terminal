@@ -69,7 +69,7 @@ function TabButton({ tab, selected, canClose, chatId, chatSlots, onKeyDown }: Ta
         tabIndex={selected ? 0 : -1}
         data-tab-id={tab.id}
         className={cls}
-        title={title}
+        data-tip={title}
         {...(signal === null ? {} : { 'aria-label': `${baseTitle}, ${signalWords(signal)}` })}
         onMouseDown={keepFocus}
         onClick={() => {
@@ -81,7 +81,7 @@ function TabButton({ tab, selected, canClose, chatId, chatSlots, onKeyDown }: Ta
         onKeyDown={(e) => onKeyDown(e, tab.id)}
       >
         {visible && <span className="term-tab-dot" aria-hidden="true" />}
-        {otherName !== null && <span className="term-tab-dot is-other" aria-hidden="true" title={`Visible to ${otherName}`} />}
+        {otherName !== null && <span className="term-tab-dot is-other" aria-hidden="true" data-tip={`Visible to ${otherName}`} />}
         {controlling && <span className="term-tab-control" aria-hidden="true" />}
         <span className="term-tab-label">{label}</span>
         {signalCls !== null && <span className={signalCls} aria-hidden="true" />}

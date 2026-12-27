@@ -49,7 +49,7 @@ The tab's chat turn is busy, the shell is still live (“Restart” is only for 
 Orange is attention (“needs your answer”), blue is idle (“agent finished”), red is error (“agent error”, a failed tool call). Tell the user to click the tab (it mutes attention) or to use “Dismiss signal” from the tab's menu.
 
 ## A reply was redone
-The chat shows “Command finished: redoing the reply.” when a command you were using finished while you were replying. This is normal: the reply is written again with the command's result. It is not an error. An idle agent is not woken when a command exits. At most three redos happen in one turn.
+When a command finishes while you are replying, the reply is silently written again with the command's result. It is not an error. An idle agent is not woken when a command exits. At most three redos happen in one turn.
 
 ## Writing a file on a remote shell
 write_file and edit_file reach only this machine. On a remote shell, write a multi-line file in one run_command with a quoted heredoc: `cat > file <<'EOF'`, the lines, then `EOF`. Do not chain printf or echo with nested quotes; one missing quote stops the whole line.

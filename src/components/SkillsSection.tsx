@@ -157,7 +157,7 @@ export function SkillsSection({ view, loadError, loading, saving, saveError, onR
                 <ul className="settings-hint-list">
                   {view.roots.map((r) => (
                     <li key={r.path}>
-                      <code className="settings-truncate" title={displayText(r.path)}>
+                      <code className="settings-truncate" data-tip={displayText(r.path)}>
                         {displayText(r.path)}
                       </code>
                     </li>
@@ -189,16 +189,16 @@ export function SkillsSection({ view, loadError, loading, saving, saveError, onR
                       {hidden && <span className="settings-tag settings-tag-muted">shadowed</span>}
                     </div>
                     {hidden && <span className="settings-dim">{displayText(shadowNote(skill.shadowed_by ?? ''))}</span>}
-                    <p className="settings-dim settings-clamp" title={displayText(skill.description)}>
+                    <p className="settings-dim settings-clamp" data-tip={displayText(skill.description)}>
                       {capDisplay(skill.description, SKILL_DESCRIPTION_CHARS)}
                     </p>
-                    <span className="settings-dim settings-truncate" title={displayText(skill.path)}>
+                    <span className="settings-dim settings-truncate" data-tip={displayText(skill.path)}>
                       {displayText(skill.path)}
                     </span>
                   </div>
                   {skill.source === 'builtin' && (
                     <div className="settings-skill-controls">
-                      <span className="settings-tag settings-tag-muted" title="Always available">
+                      <span className="settings-tag settings-tag-muted" data-tip="Always available">
                         locked
                       </span>
                     </div>
@@ -299,7 +299,7 @@ function SkillFolders({ view, saving, onSave, onEdit }: { view: SkillsView; savi
                 <span className="settings-tag settings-tag-muted">locked</span>
               </span>
             </div>
-            <code className="settings-truncate" title={displayText(watt.path)}>
+            <code className="settings-truncate" data-tip={displayText(watt.path)}>
               {displayText(watt.path)}
             </code>
           </li>
@@ -313,7 +313,7 @@ function SkillFolders({ view, saving, onSave, onEdit }: { view: SkillsView; savi
                 <span className="settings-tags">{source !== undefined && <span className="settings-tag settings-tag-muted">{SOURCE_LABEL[source]}</span>}</span>
                 <span className={FOLDER_STATUS_CLASS[entry.status]}>{FOLDER_STATUS_LABEL[entry.status]}</span>
               </div>
-              <code className="settings-truncate" title={label}>
+              <code className="settings-truncate" data-tip={label}>
                 {label}
               </code>
               {entry.path !== null && entry.path !== entry.folder && <span className="settings-path">{displayText(entry.path)}</span>}
