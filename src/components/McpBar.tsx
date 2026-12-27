@@ -107,7 +107,7 @@ export function McpPanel({ id, open, servers, pending, error, onToggle }: PanelP
             <li key={server.name} className="mcp-row">
               <span className="mcp-dot" data-tone={serverTone(server)} aria-hidden="true" />
               <span className="mcp-row-name">{server.name}</span>
-              <span className="mcp-row-state" title={stateMessage(server)}>
+              <span className="mcp-row-state" data-tip={stateMessage(server)}>
                 {stateLabel(server)}
               </span>
               <button

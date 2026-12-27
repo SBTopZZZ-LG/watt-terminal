@@ -36,7 +36,7 @@ export function AttachmentChips({ items, onRemove }: Props) {
           );
         }
         const remove = (
-          <button type="button" className="bar-attach-remove" aria-label={`Remove ${item.name}`} title={`Remove ${item.name}`} onClick={() => onRemove(item.key)}>
+          <button type="button" className="bar-attach-remove" aria-label={`Remove ${item.name}`} data-tip={`Remove ${item.name}`} onClick={() => onRemove(item.key)}>
             ✕
           </button>
         );
@@ -47,11 +47,12 @@ export function AttachmentChips({ items, onRemove }: Props) {
                 type="button"
                 className="bar-attach-open"
                 aria-label={`View ${item.name}`}
+                data-tip={item.name}
                 onClick={() =>
                   openImage({ name: item.name, thumb: item.thumb, full: item.data && `data:${item.data.mime};base64,${item.data.b64}` })
                 }
               >
-                <img className="bar-attach-thumb" src={item.thumb} alt={item.name} title={item.name} draggable={false} />
+                <img className="bar-attach-thumb" src={item.thumb} alt={item.name} data-tip={item.name} draggable={false} />
               </button>
               {remove}
             </div>

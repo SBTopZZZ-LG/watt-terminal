@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appHotkeyFor } from './appHotkeys';
+import { appHotkeyFor, fullscreenEscape } from './appHotkeys';
 import type { HotkeyEvent } from './appHotkeys';
 
 interface Mods {
@@ -9,6 +9,26 @@ interface Mods {
   shift?: boolean;
   type?: string;
 }
+
+describe('fullscreen Escape', () => {
+  const escape = { key: 'Escape', keyCode: 27, isComposing: false, defaultPrevented: false };
+  it('exits for ordinary Escape, but leaves transient controls and dialogs to handle it', () => {
+    expect(fullscreenEscape(escape, null)).toBe(true);
+    const target = { closest: (selector: string) => {
+      expect(selector).toContain('[role="dialog"]');
+      expect(selector).toContain('.chat-find');
+      expect(selector).toContain('[aria-controls="command-menu"]');
+      return {} as Element;
+    } };
+    expect(fullscreenEscape(escape, target)).toBe(false);
+    expect(fullscreenEscape({ ...escape, defaultPrevented: true }, null)).toBe(false);
+    expect(fullscreenEscape({ ...escape, key: 'Enter' }, null)).toBe(false);
+  });
+  it('does not interrupt IME composition, including the legacy keyCode', () => {
+    expect(fullscreenEscape({ ...escape, isComposing: true }, null)).toBe(false);
+    expect(fullscreenEscape({ ...escape, keyCode: 229 }, null)).toBe(false);
+  });
+});
 
 function ev(key: string, mods: Mods = {}, code = ''): HotkeyEvent {
   return {

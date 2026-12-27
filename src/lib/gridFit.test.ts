@@ -56,6 +56,41 @@ function fake(overflowing: boolean, fixOnRefit: number | null = null): Fake & { 
 }
 
 describe('createOverflowGuard', () => {
+  it('does not consume retries or warn while fitting is paused, and can recover afterward', async () => {
+    let enabled = false;
+    let refits = 0;
+    let warnings = 0;
+    let overflowing = true;
+    const check = createOverflowGuard({
+      enabled: () => enabled,
+      measure: () => ({ screenRight: overflowing ? 920 : 800, hostRight: 900, padRight: 12 }),
+      refit: async () => { refits++; overflowing = false; },
+      onGiveUp: () => { warnings++; },
+    });
+    await check();
+    await check();
+    expect(refits).toBe(0);
+    expect(warnings).toBe(0);
+    enabled = true;
+    await check();
+    expect(refits).toBe(1);
+    expect(warnings).toBe(0);
+  });
+
+  it('stops a running check when fitting is paused during a refit', async () => {
+    let enabled = true;
+    let refits = 0;
+    let warnings = 0;
+    const check = createOverflowGuard({
+      enabled: () => enabled,
+      measure: () => ({ screenRight: 920, hostRight: 900, padRight: 12 }),
+      refit: async () => { refits++; enabled = false; },
+      onGiveUp: () => { warnings++; },
+    });
+    await check();
+    expect(refits).toBe(1);
+    expect(warnings).toBe(0);
+  });
   it('does nothing when the grid fits', async () => {
     const f = fake(false);
     await f.check();

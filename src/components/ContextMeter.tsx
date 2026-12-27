@@ -105,7 +105,7 @@ export function ContextMeter({ usage }: Props) {
         aria-expanded={open}
         aria-controls={detailId}
         aria-label={cache === null ? summary : `${summary}, ${cache.label}`}
-        title={title}
+        data-tip={title}
         onClick={() => setOpen((o) => !o)}
       >
         <span
@@ -120,7 +120,7 @@ export function ContextMeter({ usage }: Props) {
         </span>
         <span className="context-meter-percent">{limit === null ? used : percent(usage.used, limit)}</span>
         {cache !== null && (
-          <span className="context-meter-cache" title={cache.title}>
+          <span className="context-meter-cache" data-tip={cache.title}>
             {cache.label}
           </span>
         )}

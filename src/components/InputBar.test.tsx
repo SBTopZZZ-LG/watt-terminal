@@ -65,7 +65,7 @@ describe('InputBar: the field sizes to its text', () => {
     expect(tag).toContain('aria-hidden="true"');
     expect(html).toContain('bar-mirror" aria-hidden="true">Ask the agent… </div>');
     // The shortcut hint is the input's tooltip, not its placeholder.
-    expect(tagHolding(html, 'textarea', 'bar-input')).toContain('title="Ctrl/Cmd+Shift+A to focus, Esc to return"');
+    expect(tagHolding(html, 'textarea', 'bar-input')).toContain('data-tip="Ctrl/Cmd+Shift+A to focus, Esc to return"');
   });
 
   it('the mirror holds the inline hint when the hint is the placeholder', () => {
@@ -193,7 +193,7 @@ describe('InputBar: the approval row', () => {
     const tag = tagHolding(html, 'button', 'bar-approval-toggle');
     expect(tag).toContain('type="button"');
     expect(tag).toContain('aria-pressed="false"');
-    expect(tag).toContain('data-tip="manual: each command asks for approval. Click (or Shift+Tab) to bypass approval for this session."');
+    expect(tag).toContain('data-tip="manual: each command asks for approval. Click (or Shift+Tab) to bypass approval for this conversation."');
     expect(tag).not.toContain('title=');
     expect(tag).not.toContain('is-bypass');
     expect(tag).not.toContain('is-suspended');
@@ -210,7 +210,7 @@ describe('InputBar: the approval row', () => {
     expect(tag).toContain('is-bypass');
     expect(tag).not.toContain('is-suspended');
     expect(tag).toContain(
-      'data-tip="Bypass is ON: the agent runs every command without asking, even ones your deny rules or the built-in checks would block. It resets when Watt restarts. Click to turn off."',
+      'data-tip="Bypass is ON: the agent runs every command without asking, even ones your deny rules or the built-in checks would block. It is saved for this conversation and restored when reopened. Click to turn off."',
     );
     expect(html).toContain('>bypass</button>');
   });

@@ -554,6 +554,29 @@ fn reasoning_deltas(events: &[AgentEvent]) -> Vec<String> {
 }
 
 #[test]
+fn mixed_stream_chunk_emits_reasoning_before_answer_and_preserves_history() {
+    let sse = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Re\",\"reasoning_content\":\"Plan the response.\"}}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"con done.\"}}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n";
+    let provider = serve(vec![Script::sse(sse)]);
+    let conv = Conversation::new().unwrap();
+    let mut agent = agent_for(&settings(&provider.url, true), &conv, Arc::new(TurnCancel::new()));
+    let events = turn(&mut agent, &FakeTools::default(), &no_gate(), "hi");
+    let pieces: Vec<_> = events.iter().filter_map(|e| match e {
+        AgentEvent::TextDelta { text } => Some(("text", text.as_str())),
+        AgentEvent::ReasoningDelta { text } => Some(("reasoning", text.as_str())),
+        _ => None,
+    }).collect();
+    assert_eq!(pieces, [("reasoning", "Plan the response."), ("text", "Re"), ("text", "con done.")]);
+    let messages = stored_raw(&conv.history());
+    let answer = messages.last().unwrap();
+    assert_eq!(answer["content"], "Recon done.");
+    assert_eq!(answer[REASONING_KEY], "Plan the response.");
+}
+
+#[test]
 fn streamed_reasoning_comes_before_the_answer_and_keeps_thinking_active() {
     let sse = "\
 data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Let me \"}}]}\n\n\
@@ -598,6 +621,46 @@ fn non_streamed_reasoning_is_one_event_before_the_text() {
     assert!(reasoning < text, "{events:?}");
     assert_eq!(texts(&events), ["Hi there"]);
     assert_eq!(stored(&conv.history()), vec![json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "Hi there"})]);
+}
+
+#[test]
+fn reasoning_round_trips_over_tool_calls_model_switch_and_reopen() {
+    let mut tool = tool_reply(&[("call_1", "get_cwd", "{}")]);
+    tool["choices"][0]["message"]["reasoning_content"] = json!("model A tool plan");
+    let mut answer_a = text_reply("first answer");
+    answer_a["choices"][0]["message"]["reasoning_content"] = json!("model A final plan");
+    let mut answer_b = text_reply("second answer");
+    answer_b["choices"][0]["message"]["reasoning_content"] = json!("model B plan");
+    let provider = serve(vec![Script::json(tool), Script::json(answer_a), Script::json(answer_b), Script::json(text_reply("resumed"))]);
+    let local_url = reqwest::Url::parse(&provider.url).unwrap();
+    let port = local_url.port().unwrap();
+    let address = format!("127.0.0.1:{port}").parse().unwrap();
+    let client = reqwest::Client::builder().no_proxy().resolve("opencode.ai", address).build().unwrap();
+    let url = format!("http://opencode.ai:{port}/v1/chat/completions");
+    let mut config = settings(&url, false);
+    config.model = "deepseek-a".into();
+    let conv = Conversation::new().unwrap();
+    let make_agent = |s: &LlmSettings| LlmAgent::new(&client, s.clone(), &conv.id(), conv.history(), conv.todos(), Arc::new(TurnCancel::new()));
+    turn(&mut make_agent(&config), &FakeTools::default(), &no_gate(), "first");
+    config.model = "deepseek-b".into();
+    turn(&mut make_agent(&config), &FakeTools::default(), &no_gate(), "second");
+    let saved = watt_terminal_lib::core::persist::conversations::redact_messages(&conv.history().lock().unwrap().snapshot(), &Redactor::new(Vec::new()));
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    let restored = History::from_messages(serde_json::from_slice(&bytes).unwrap());
+    conv.restore(conv.id(), restored, Vec::new(), false);
+    config.model = "deepseek-a".into();
+    turn(&mut make_agent(&config), &FakeTools::default(), &no_gate(), "third");
+    let requests: Vec<Value> = provider.requests().iter().map(|raw| body_of(raw)).collect();
+    assert_eq!(requests.len(), 4);
+    let messages = |i: usize| requests[i]["messages"].as_array().unwrap();
+    let a_tool = messages(1).iter().find(|m| m.get("tool_calls").is_some()).unwrap();
+    assert_eq!(a_tool["reasoning_content"], "model A tool plan");
+    let switched: Vec<_> = messages(2).iter().filter(|m| m["role"] == "assistant").collect();
+    assert!(switched.iter().all(|m| m["reasoning_content"] == ""));
+    let resumed: Vec<_> = messages(3).iter().filter(|m| m["role"] == "assistant").collect();
+    assert_eq!(resumed[0]["reasoning_content"], "model A tool plan");
+    assert_eq!(resumed[1]["reasoning_content"], "model A final plan");
+    assert_eq!(resumed[2]["reasoning_content"], "");
 }
 
 #[test]

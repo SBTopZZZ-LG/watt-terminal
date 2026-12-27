@@ -174,7 +174,7 @@ describe('ProviderEditor: fetch and test, and their reasons', () => {
     const d = { ...SAVED, isNew: true, id: 'fresh' };
     const button = buttonText(html({ draft: d, saved: null }), 'Fetch models');
     expect(button).toContain('disabled=""');
-    expect(button).toContain('title="Save the provider first.');
+    expect(button).toContain('data-tip="Save the provider first.');
   });
 
   it('fetch is disabled while there are unsaved changes', () => {

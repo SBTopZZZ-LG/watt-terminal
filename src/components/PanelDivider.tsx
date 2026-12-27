@@ -83,7 +83,7 @@ export function PanelDivider({ dock, container, valueNow, measure, onResize, onR
       aria-valuenow={Math.round(valueNow)}
       aria-valuemin={min}
       aria-valuemax={max}
-      title="Drag to resize. Double-click to reset."
+      data-tip="Drag to resize. Double-click to reset."
       className={classes.join(' ')}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
