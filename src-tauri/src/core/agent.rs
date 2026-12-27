@@ -358,8 +358,7 @@ pub enum AgentEvent {
     QuestionRequest { call_id: String, questions: Vec<questions::Question> },
     /// Streamed assistant text. `Text` is still used for whole messages.
     TextDelta { text: String },
-    /// Streamed reasoning text of the model (shown live and stored redacted for the transcript). Provider-specific
-    /// reasoning may also be replayed to the same provider and model. It does
+    /// Streamed reasoning text of the model (shown live; stored with the reply for the transcript, never sent back). It does
     /// not change the "thinking" state.
     /// The wire type is `reasoning_delta`.
     ReasoningDelta { text: String },

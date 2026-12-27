@@ -20,7 +20,6 @@ import { AttachmentChips } from './AttachmentChips';
 import type { ChipItem } from './AttachmentChips';
 import { CommandMenu, commandMenuItemId, COMMAND_MENU_ID } from './CommandMenu';
 import { McpBar } from './McpBar';
-import { DisabledTip } from './Tooltip';
 import { clearDraftIfSame, draftOnKeyChange, loadDraft, NEW_DRAFT_KEY, readCache, saveDraft } from '../lib/conversationCache';
 import { defaultSizeStorage } from '../lib/zoom';
 
@@ -299,10 +298,10 @@ export function InputBar(props: Props) {
   const bypassOn = props.autoApprove && !props.autoSuspended;
   const bypassSuspended = props.autoApprove && props.autoSuspended === true;
   const approvalTip = bypassOn
-    ? 'Bypass is ON: the agent runs every command without asking, even ones your deny rules or the built-in checks would block. It is saved for this conversation and restored when reopened. Click to turn off.'
+    ? 'Bypass is ON: the agent runs every command without asking, even ones your deny rules or the built-in checks would block. It resets when Watt restarts. Click to turn off.'
     : bypassSuspended
       ? 'Bypass was turned on in another shell, so it is off in this one: every command here asks for your approval. Click to turn it on here.'
-      : 'manual: each command asks for approval. Click (or Shift+Tab) to bypass approval for this conversation.';
+      : 'manual: each command asks for approval. Click (or Shift+Tab) to bypass approval for this session.';
   const toggleClass = bypassOn ? 'bar-approval-toggle is-bypass' : bypassSuspended ? 'bar-approval-toggle is-suspended' : 'bar-approval-toggle';
 
   /**
@@ -354,7 +353,7 @@ export function InputBar(props: Props) {
 
   if (mode === 'collapsed') {
     return (
-      <div className="bar bar-collapsed" data-tip={`${shortcutLabel('agent')} to message the agent`}>
+      <div className="bar bar-collapsed" title={`${shortcutLabel('agent')} to message the agent`}>
         <span className="bar-hint">{hint}</span>
         {bypassOn && approvalChip(true)}
       </div>
@@ -574,7 +573,7 @@ export function InputBar(props: Props) {
 
   function onKeyDown(e: ReactKeyboardEvent<HTMLTextAreaElement>) {
     // Locked: no key acts here (the field used to be disabled, which took its keys too). Focus stays, the keys do nothing.
-    if (props.locked || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+    if (props.locked || e.nativeEvent.isComposing) {
       return;
     }
     // The menu first: plain keys move, accept or dismiss it. A Ctrl/Meta/Alt chord is not the menu's: it falls
@@ -707,17 +706,17 @@ export function InputBar(props: Props) {
               </span>
               {q.attachments.length > 0 && <span className="bar-queue-note">{queuedAttachmentNote(q.attachments.length)}</span>}
               {/* mousedown keeps focus where it is; the click then puts the text in the input and selects it. */}
-              <DisabledTip disabled={props.locked} text="Remove queued message"><button
+              <button
                 type="button"
                 className="bar-queue-remove"
                 aria-label="Remove queued message"
-                data-tip="Remove queued message"
+                title="Remove queued message"
                 disabled={props.locked}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => unqueue(q.id)}
               >
                 ×
-              </button></DisabledTip>
+              </button>
             </div>
           ))}
         </div>
@@ -728,17 +727,17 @@ export function InputBar(props: Props) {
       )}
       {mode === 'chat' && <McpBar />}
       {/* mousedown keeps focus in the input, as for Send. The picker opens on the hidden file input. */}
-      <DisabledTip disabled={props.locked} text="Attach files"><button
+      <button
         type="button"
         className="bar-attach-button"
         aria-label="Attach files"
-        data-tip="Attach files"
+        title="Attach files"
         disabled={props.locked}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => fileInputRef.current?.click()}
       >
         <ClipIcon />
-      </button></DisabledTip>
+      </button>
       <input ref={fileInputRef} type="file" multiple hidden onChange={onPick} />
       <div className={busy ? 'bar-field is-busy' : 'bar-field'}>
         {/*
@@ -755,7 +754,7 @@ export function InputBar(props: Props) {
           rows={1}
           value={text}
           placeholder={placeholder}
-          data-tip={SHORTCUT_HINT}
+          title={SHORTCUT_HINT}
           aria-label="Message the agent"
           spellCheck={false}
           autoComplete="off"
@@ -777,17 +776,17 @@ export function InputBar(props: Props) {
       </div>
       {menuOpen && <CommandMenu items={menuItems} index={selectedIndex} onAccept={acceptItem} onHover={setMenuIndex} />}
       {/* mousedown keeps focus in the input: a blur closes the bar on the alternate screen. */}
-      <DisabledTip disabled={send.disabled} text={send.stop ? 'Stop' : 'Send'}><button
+      <button
         type="button"
         className={send.stop ? 'bar-send is-stop' : 'bar-send'}
         aria-label={send.stop ? 'Stop' : 'Send'}
-        data-tip={send.stop ? 'Stop' : 'Send'}
+        title={send.stop ? 'Stop' : 'Send'}
         disabled={send.disabled}
         onMouseDown={(e) => e.preventDefault()}
         onClick={onSendClick}
       >
         {send.stop ? <StopIcon /> : <SendIcon />}
-      </button></DisabledTip>
+      </button>
       {mode === 'chat' && !busy && !props.locked && props.suggestions.length > 0 && (
         <div className="bar-suggest">
           <span className="bar-suggest-head">Suggested:</span>

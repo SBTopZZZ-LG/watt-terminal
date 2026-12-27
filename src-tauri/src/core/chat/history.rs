@@ -25,8 +25,6 @@ pub const STEER_SKIPPED: &str = "skipped: the user sent a new message";
 /// Set on a stored assistant message: the model's reasoning, redacted, shown as a thinking block when the conversation
 /// is reloaded. It is never sent to the provider (see `messages_with`), and it is not a reasoning field of the provider.
 pub const REASONING_KEY: &str = "watt_reasoning";
-/// Provider-specific reasoning, scoped to the endpoint and model that produced it.
-pub const REPLAY_KEY: &str = "watt_reasoning_replay";
 
 #[derive(Debug, Default)]
 pub struct History {
@@ -136,10 +134,6 @@ impl History {
     /// stored messages are not changed. Dropped turns are cut at a turn's user message (a steer is never one), so no tool
     /// result is separated from its call, and the first message after the system message is the first kept user message.
     pub fn messages_with(&self, system: &str, resolver: &mut Resolver<'_>, plan: &TrimPlan) -> Vec<Value> {
-        self.messages_with_replay(system, resolver, plan, None)
-    }
-
-    pub fn messages_with_replay(&self, system: &str, resolver: &mut Resolver<'_>, plan: &TrimPlan, origin: Option<&str>) -> Vec<Value> {
         let turns: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| is_turn_start(m)).map(|(i, _)| i).collect();
         // The last turn is never dropped.
         let drop = plan.drop_turns.min(turns.len().saturating_sub(1));
@@ -158,17 +152,6 @@ impl History {
             if let Some(obj) = wire.as_object_mut() {
                 obj.remove(STEER_KEY);
                 obj.remove(REASONING_KEY);
-                if let Some(replay) = obj.remove(REPLAY_KEY)
-                    && role(m) == Some("assistant")
-                    && origin.is_some_and(|origin| replay.get("origin").and_then(Value::as_str) == Some(origin))
-                    && let Some(fields) = replay.get("fields").and_then(Value::as_object)
-                {
-                    for (key, value) in fields {
-                        if REASONING_KEYS.contains(&key.as_str()) {
-                            obj.insert(key.clone(), value.clone());
-                        }
-                    }
-                }
             }
             if role(m) == Some("user") {
                 if let Some(parts) = m.get("content").and_then(Value::as_array) {
@@ -343,9 +326,6 @@ fn repair_user(mut m: Value) -> Option<Value> {
 /// Repairs an assistant message for `from_messages`: the content shape, and the tool calls (usable, unique ids
 /// only; no `tool_calls` key when none are left). `None` when the message cannot be kept.
 fn repair_assistant(mut m: Value) -> Option<Value> {
-    // Old or imported histories may contain unscoped provider fields. Only the provenance-tagged
-    // replay envelope is safe to send after switching providers or models.
-    strip_reasoning(&mut m);
     let obj = m.as_object_mut()?;
     let content_ok = match obj.get("content") {
         None | Some(Value::Null) | Some(Value::String(_)) => true,
@@ -399,42 +379,6 @@ fn close_unanswered(out: &mut Vec<Value>, pending: &mut Vec<String>, answered: &
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn replay_survives_restore_and_only_goes_to_matching_origin() {
-        let mut h = History::new();
-        h.push_user("question");
-        h.push_assistant(json!({"role":"assistant", "content":null,
-            "tool_calls":[call("c1")],
-            (REPLAY_KEY): {"origin":"same", "fields":{"reasoning_content":"the plan"}}}));
-        assert!(h.push_tool_result("c1", "result"));
-        let restored = History::from_messages(h.snapshot());
-        let send = |origin| restored.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), origin);
-        let same = send(Some("same"));
-        assert_eq!(same[2]["reasoning_content"], "the plan");
-        assert!(same[2].get(REPLAY_KEY).is_none());
-        assert!(send(Some("other"))[2].get("reasoning_content").is_none());
-        assert!(send(None)[2].get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn restored_unscoped_reasoning_never_leaks_to_a_different_model() {
-        let history = History::from_messages(vec![json!({"role":"assistant", "content":"answer",
-            "reasoning_content":"old private reasoning", "reasoning_details":[{"signature":"old"}]})]);
-        let wire = history.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), Some("new-model"));
-        assert!(wire[1].get("reasoning_content").is_none());
-        assert!(wire[1].get("reasoning_details").is_none());
-        assert!(history.snapshot()[0].get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn replay_envelopes_on_non_assistant_messages_are_never_sent() {
-        let history = History::from_messages(vec![json!({"role":"user", "content":"hello", (REPLAY_KEY): {
-            "origin":"same", "fields":{"reasoning_content":"injected"}}})]);
-        let wire = history.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), Some("same"));
-        assert!(wire[1].get("reasoning_content").is_none());
-        assert!(wire[1].get(REPLAY_KEY).is_none());
-    }
 
     fn call(id: &str) -> Value {
         json!({"id": id, "type": "function", "function": {"name": "get_cwd", "arguments": "{}"}})

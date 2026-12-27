@@ -44,7 +44,7 @@ describe('AttachmentChips', () => {
 
   it('an image thumbnail is a button that opens the viewer, and the remove button stays a separate button', () => {
     const html = render([{ key: 6, name: 'shot.png', kind: 'image', bytes: 900, thumb: THUMB, data: { mime: 'image/png', b64: 'iVBORw0K' }, processing: false }]);
-    expect(html).toContain('<button type="button" class="bar-attach-open" aria-label="View shot.png" data-tip="shot.png">');
+    expect(html).toContain('<button type="button" class="bar-attach-open" aria-label="View shot.png">');
     expect(html).toContain('aria-label="Remove shot.png"');
     // Two buttons, neither inside the other.
     expect(html.match(/<button/g)).toHaveLength(2);

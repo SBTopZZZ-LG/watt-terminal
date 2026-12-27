@@ -73,7 +73,7 @@ export function ToolRow({ item }: { item: ToolItem }) {
             {head.label}
             {head.caption !== null && <span className="tool-caption" data-tip={captionTip ?? undefined}>{` · ${head.caption}`}</span>}
             {item.decision !== null && !declined && (
-              <span className={`decision decision-${item.decision}`} data-tip={decisionTooltip(item.decision, item.reason) ?? undefined}>
+              <span className={`decision decision-${item.decision}`} title={decisionTooltip(item.decision, item.reason) ?? undefined}>
                 {` ${decisionLabel(item.decision, item.reason)}`}
               </span>
             )}
