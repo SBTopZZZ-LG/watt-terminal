@@ -7,7 +7,6 @@ import App from "./App";
 import { ErrorBoundary, installCrashLogging } from "./components/ErrorBoundary";
 import { ImageViewerProvider } from "./components/ImageViewer";
 import { WindowFrame } from "./components/WindowFrame";
-import { Tooltip } from "./components/Tooltip";
 import { installDropGuard } from "./lib/dropGuard";
 import { installWebviewGuards } from "./lib/webviewGuards";
 
@@ -26,7 +25,6 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
         <ErrorBoundary>
           <App />
         </ErrorBoundary>
-        <Tooltip />
       </WindowFrame>
     </ImageViewerProvider>
   </React.StrictMode>,

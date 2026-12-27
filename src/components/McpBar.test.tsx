@@ -73,7 +73,7 @@ describe('McpPanel', () => {
 
   it('puts a failure message in the state tooltip, not in the row text', () => {
     const out = panel();
-    expect(out).toContain('data-tip="spawn ENOENT"');
+    expect(out).toContain('title="spawn ENOENT"');
   });
 
   it('disables every switch while one is being saved', () => {

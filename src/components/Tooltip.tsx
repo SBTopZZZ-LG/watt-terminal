@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode, Ref } from 'react';
-import { dismissTipForKey, isClipped, placement, resolveTip, showDelay, withTipDescription } from '../lib/tooltip';
+import type { Ref } from 'react';
+import { isClipped, placement, resolveTip, showDelay } from '../lib/tooltip';
 import { isStreamingScroll } from '../lib/streamingScroll';
 import type { Placement } from '../lib/tooltip';
 
@@ -88,7 +88,7 @@ export function Tooltip() {
         }
         visible = true;
         savedDescribedBy = anchor.getAttribute('aria-describedby');
-        anchor.setAttribute('aria-describedby', withTipDescription(savedDescribedBy, TIP_ID));
+        anchor.setAttribute('aria-describedby', TIP_ID);
         setView({ text, pos: null });
         // The anchor can be removed without a mouse event (a list re-renders, a row goes): then the tip goes too.
         observer = new MutationObserver(() => {
@@ -139,8 +139,7 @@ export function Tooltip() {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target;
-      if (dismissTipForKey(e.key, target instanceof Element ? target.tagName : undefined)) {
+      if (e.key === 'Escape') {
         hide();
       }
     };
@@ -156,8 +155,7 @@ export function Tooltip() {
       }
     };
     document.addEventListener('scroll', onScroll, { capture: true, passive: true });
-    // Capture at the window so modal and fullscreen handlers cannot prevent dismissal by stopping propagation.
-    window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keydown', onKeyDown);
     window.addEventListener('blur', hide);
     window.addEventListener('resize', hide);
     return () => {
@@ -167,7 +165,7 @@ export function Tooltip() {
       document.removeEventListener('focusout', onFocusOut);
       document.removeEventListener('mousedown', hide);
       document.removeEventListener('scroll', onScroll, { capture: true });
-      window.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('blur', hide);
       window.removeEventListener('resize', hide);
       hide();
@@ -178,12 +176,6 @@ export function Tooltip() {
     return null;
   }
   return <TipBox ref={tipRef} text={view.text} pos={view.pos} />;
-}
-
-/** A disabled control cannot reliably receive pointer or keyboard events; its wrapper exposes the explanation. */
-export function DisabledTip({ disabled, text, children }: { disabled: boolean; text?: string; children: ReactNode }) {
-  if (!disabled || !text) return children;
-  return <span className="disabled-tip-anchor" data-tip={text} role="group" aria-label={text} aria-disabled="true" tabIndex={0}>{children}</span>;
 }
 
 interface TipBoxProps {

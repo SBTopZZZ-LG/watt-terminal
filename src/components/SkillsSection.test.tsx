@@ -61,7 +61,7 @@ describe('SkillsSection: the built-in skill', () => {
     const row = /<li class="[^"]*settings-skill[^"]*"[\s\S]*?<\/li>/.exec(html)?.[0] ?? '';
     expect(row).toContain('>watt</span>');
     expect(row).toContain('>Built in</span>');
-    expect(row).toContain('data-tip="Always available"');
+    expect(row).toContain('title="Always available"');
     expect(row).not.toContain('type="checkbox"');
     expect(row).not.toContain('<select');
   });
@@ -102,7 +102,7 @@ describe('SkillsSection', () => {
   it('a long folder or path is cut on one line with its full text in the title', () => {
     const long = `C:/Users/someone/${'deeply-nested-folder/'.repeat(12)}skills`;
     const html = render({ view: { ...VIEW, folders: [{ folder: long, path: long, status: 'found' }] } });
-    expect(html).toContain(`class="settings-truncate" data-tip="${long}">${long}</code>`);
+    expect(html).toContain(`class="settings-truncate" title="${long}">${long}</code>`);
     expect(html).toContain('settings-truncate');
   });
 
@@ -147,7 +147,7 @@ describe('SkillsSection', () => {
     expect(html).toContain('…');
     // The text shown is cut; the full text is only in the title, for the hover.
     expect(html).not.toContain(`>${long.trim()}<`);
-    expect(html).toContain(`data-tip="${long.trim()}`);
+    expect(html).toContain(`title="${long.trim()}`);
     expect(html).toContain('settings-clamp');
     expect(SKILL_DESCRIPTION_CHARS).toBe(200);
   });

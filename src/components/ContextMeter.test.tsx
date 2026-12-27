@@ -65,14 +65,14 @@ describe('ContextMeter: collapsed', () => {
     expect(out).not.toContain('context-meter-figures');
     expect(out).toContain('<span class="context-meter-percent">48k</span>');
     expect(out).toContain('aria-label="Context: 48k tokens used, limit unknown"');
-    expect(out).toContain('data-tip="Context limit unknown. Show the details"');
+    expect(out).toContain('title="Context limit unknown. Show the details"');
   });
 });
 
 describe('ContextMeter: the cache hit figure', () => {
   it('shows the share of the prompt served from cache, with a title giving the counts', () => {
     const out = meter(usage({ used: 1234, cached_tokens: 1024 }));
-    expect(out).toContain('<span class="context-meter-cache" data-tip="1,024 of 1,234 prompt tokens served from the provider&#x27;s cache">cache 83%</span>');
+    expect(out).toContain('<span class="context-meter-cache" title="1,024 of 1,234 prompt tokens served from the provider&#x27;s cache">cache 83%</span>');
     expect(out).toContain('aria-label="Context: 15% used, 1.2k of 8k tokens, cache 83%"');
   });
 

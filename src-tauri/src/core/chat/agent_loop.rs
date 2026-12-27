@@ -32,7 +32,7 @@ use crate::core::external_tools::{ExternalApproval, ExternalToolHost};
 use crate::core::foreground::{Foreground, ForegroundKind};
 use crate::core::chat::attachments::{Attachment, Resolver, transcript_view, user_content};
 use crate::core::chat::context::{self, Calibrator, ContextUsage};
-use crate::core::chat::history::{History, REASONING_KEY, REPLAY_KEY, STEER_SKIPPED};
+use crate::core::chat::history::{History, REASONING_KEY, STEER_SKIPPED};
 use crate::core::chat::instructions;
 use crate::core::chat::project::project;
 use crate::core::chat::prompt;
@@ -888,9 +888,7 @@ impl LlmAgent {
     /// The request under `plan`: its system text, and its wire messages built with `resolver`.
     fn request(&self, system: &str, plan: &TrimPlan, resolver: &mut Resolver<'_>) -> WireRequest {
         let system = trim::system_for(system, plan);
-        let origin = reasoning_origin(&self.cfg.chat_url, &self.model);
-        let mut messages = lock(&self.history).messages_with_replay(&system, resolver, plan, origin.as_deref());
-        prepare_reasoning_replay(&mut messages, &self.redactor, &self.cfg.chat_url, &self.model);
+        let messages = lock(&self.history).messages_with(&system, resolver, plan);
         WireRequest { system, messages, trimmed: !plan.is_none() }
     }
 
@@ -1206,9 +1204,7 @@ impl Agent for LlmAgent {
             // The next request is compared with the tools this one was offered (see `tools_note`). A pending note holds the
             // baseline until it is delivered below: a reply that delivers none, or a turn that ends first, keeps it.
             settle_offered(&self.offered_tools, &mut offered, &note);
-            let mut message = with_reasoning(&self.redactor, reply.raw, &reply.reasoning);
-            preserve_provider_reasoning(&mut message, &self.redactor, &self.cfg.chat_url, &self.model);
-            lock(&self.history).push_assistant(message);
+            lock(&self.history).push_assistant(with_reasoning(&self.redactor, reply.raw, &reply.reasoning));
             if reply.tool_calls.is_empty() {
                 // A steer that is waiting continues the turn: it goes in, and the model is asked again. Otherwise the mailbox
                 // closes in the same step as this check, so no steer can land after it and be lost (see `Steer::take_or_close`).
@@ -1465,71 +1461,6 @@ fn with_reasoning(redactor: &Redactor, mut message: Value, reasoning: &str) -> V
         message[REASONING_KEY] = json!(redactor.redact(reasoning));
     }
     message
-}
-
-/// Only known compatible endpoints receive replayed reasoning. Hash the full endpoint (which can contain credentials)
-/// and model, so neither the endpoint nor credentials are written into the conversation as provenance.
-fn reasoning_origin(url: &str, model: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    let host = parsed.host_str()?;
-    if !matches!(host, "opencode.ai" | "openrouter.ai" | "api.deepseek.com") { return None; }
-    Some(crate::core::persist::attachments::sha256_hex(format!("{url}\0{model}").as_bytes()))
-}
-
-/// Do not persist protocol blocks containing values the redactor would alter: signatures require exact replay.
-fn reasoning_is_safe(value: &Value, redactor: &Redactor) -> bool {
-    match value {
-        Value::String(s) => redactor.redact(s) == *s,
-        Value::Array(items) => items.iter().all(|v| reasoning_is_safe(v, redactor)),
-        Value::Object(items) => items.values().all(|v| reasoning_is_safe(v, redactor)),
-        _ => true,
-    }
-}
-
-/// Recheck against the current credentials and provide DeepSeek's required field for history whose
-/// original reasoning was never recorded (old conversations, interrupted replies, or another model).
-fn prepare_reasoning_replay(messages: &mut [Value], redactor: &Redactor, url: &str, model: &str) {
-    let host = reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_string));
-    let needs_field = matches!(host.as_deref(), Some("opencode.ai" | "api.deepseek.com"))
-        && model.to_ascii_lowercase().contains("deepseek");
-    for message in messages {
-        if message.get("role").and_then(Value::as_str) != Some("assistant") { continue; }
-        let Some(obj) = message.as_object_mut() else { continue };
-        if obj.get("reasoning_details").is_some_and(|value| !reasoning_is_safe(value, redactor)) {
-            obj.remove("reasoning_details");
-        }
-        for key in ["reasoning", "reasoning_content"] {
-            if let Some(Value::String(text)) = obj.get_mut(key) {
-                *text = redactor.redact(text);
-            }
-        }
-        if needs_field && !obj.get("reasoning_content").is_some_and(Value::is_string) {
-            obj.insert("reasoning_content".into(), json!(""));
-        }
-    }
-}
-
-fn preserve_provider_reasoning(message: &mut Value, redactor: &Redactor, url: &str, model: &str) {
-    let Some(origin) = reasoning_origin(url, model) else { return };
-    let Some(obj) = message.as_object_mut() else { return };
-    let host = reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_string));
-    let mut fields = serde_json::Map::new();
-    if host.as_deref() == Some("openrouter.ai") {
-        if let Some(details) = obj.get("reasoning_details").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
-            if reasoning_is_safe(details, redactor) {
-                fields.insert("reasoning_details".into(), details.clone());
-            }
-        } else if let Some(text) = obj.get("reasoning").or_else(|| obj.get("reasoning_content")).and_then(Value::as_str) {
-            fields.insert("reasoning".into(), json!(redactor.redact(text)));
-        }
-    } else if let Some(text) = obj.get("reasoning_content").or_else(|| obj.get("reasoning")).and_then(Value::as_str) {
-        fields.insert("reasoning_content".into(), json!(redactor.redact(text)));
-    } else if model.to_ascii_lowercase().contains("deepseek") {
-        fields.insert("reasoning_content".into(), json!(""));
-    }
-    if !fields.is_empty() {
-        obj.insert(REPLAY_KEY.into(), json!({"origin": origin, "fields": fields}));
-    }
 }
 
 /// The notice for a failed model call. Provider text is already free of the key (the adapter scrubs it).
@@ -1852,85 +1783,6 @@ fn lock_offered(m: &Mutex<Option<BTreeSet<String>>>) -> MutexGuard<'_, Option<BT
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn provider_reasoning_is_scoped_and_redacted_before_storage() {
-        let redactor = Redactor::new(vec!["tok-value-123456".into()]);
-        let url = "https://opencode.ai/zen/go/v1/chat/completions";
-        let mut message = json!({"role":"assistant", "content":null, "reasoning_content":"plan tok-value-123456"});
-        preserve_provider_reasoning(&mut message, &redactor, url, "deepseek-v4.1-flash");
-        assert_eq!(message[REPLAY_KEY]["fields"]["reasoning_content"], "plan [REDACTED]");
-        assert_eq!(message[REPLAY_KEY]["origin"], reasoning_origin(url, "deepseek-v4.1-flash").unwrap());
-        assert_ne!(reasoning_origin(url, "other"), reasoning_origin(url, "deepseek-v4.1-flash"));
-        assert!(reasoning_origin("https://unknown.example/v1", "m").is_none());
-    }
-
-    #[test]
-    fn signed_reasoning_with_a_secret_is_never_saved_for_replay() {
-        let redactor = Redactor::new(vec!["tok-value-123456".into()]);
-        let mut message = json!({"role":"assistant", "content":"answer", "reasoning":"private tok-value-123456", "reasoning_details":[{"type":"reasoning.text", "text":"private tok-value-123456", "signature":"signed"}]});
-        preserve_provider_reasoning(&mut message, &redactor, "https://openrouter.ai/api/v1/chat/completions", "m");
-        assert!(message.get(REPLAY_KEY).is_none());
-    }
-
-    #[test]
-    fn tool_reasoning_is_replayed_after_persistence_for_its_origin() {
-        let url = "https://opencode.ai/inference/go/openai/v1/chat/completions";
-        let redactor = Redactor::new(Vec::new());
-        let mut message = json!({"role":"assistant", "content":null, "reasoning_content":"Check cwd",
-            "tool_calls":[{"id":"c1", "type":"function", "function":{"name":"get_cwd", "arguments":"{}"}}]});
-        preserve_provider_reasoning(&mut message, &redactor, url, "deepseek-v4.1-flash");
-        let mut history = History::new();
-        history.push_user("where am I?");
-        history.push_assistant(message);
-        assert!(history.push_tool_result("c1", "cwd"));
-        let saved = crate::core::persist::conversations::redact_messages(&history.snapshot(), &redactor);
-        let restored = History::from_messages(saved);
-        let origin = reasoning_origin(url, "deepseek-v4.1-flash").unwrap();
-        let wire = restored.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), Some(&origin));
-        assert_eq!(wire[2]["reasoning_content"], "Check cwd");
-        assert_eq!(wire[3]["tool_call_id"], "c1");
-    }
-
-    #[test]
-    fn switching_models_and_reopening_keep_only_matching_reasoning_and_supply_missing_fields() {
-        let url = "https://opencode.ai/inference/go/openai/v1/chat/completions";
-        let redactor = Redactor::new(Vec::new());
-        let mut first = json!({"role":"assistant", "content":"first", "reasoning_content":"model A plan"});
-        preserve_provider_reasoning(&mut first, &redactor, url, "deepseek-a");
-        let mut second = json!({"role":"assistant", "content":"second", "reasoning_content":"model B plan"});
-        preserve_provider_reasoning(&mut second, &redactor, url, "deepseek-b");
-        let mut history = History::new();
-        history.push_user("one"); history.push_assistant(first);
-        history.push_user("two"); history.push_assistant(second);
-        history.push_user("three"); history.push_assistant(json!({"role":"assistant", "content":"[reply interrupted]"}));
-        let history = History::from_messages(history.snapshot());
-        let origin = reasoning_origin(url, "deepseek-a").unwrap();
-        let mut wire = history.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), Some(&origin));
-        prepare_reasoning_replay(&mut wire, &redactor, url, "deepseek-a");
-        assert_eq!(wire[2]["reasoning_content"], "model A plan");
-        assert_eq!(wire[4]["reasoning_content"], "");
-        assert_eq!(wire[6]["reasoning_content"], "");
-        assert!(wire[1].get("reasoning_content").is_none());
-        let mut other = history.messages_with_replay("sys", &mut Resolver::none(), &TrimPlan::none(), None);
-        prepare_reasoning_replay(&mut other, &redactor, "https://unknown.example/v1", "other");
-        assert!(other[2].get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn replay_is_rechecked_against_new_credentials_and_empty_details_fall_back_to_text() {
-        let url = "https://openrouter.ai/api/v1/chat/completions";
-        let original = Redactor::new(Vec::new());
-        let mut message = json!({"role":"assistant", "content":"ok", "reasoning":"plan", "reasoning_details":[]});
-        preserve_provider_reasoning(&mut message, &original, url, "m");
-        assert_eq!(message[REPLAY_KEY]["fields"]["reasoning"], "plan");
-        let mut wire = vec![json!({"role":"assistant", "content":"ok", "reasoning":"key tok-value-123456",
-            "reasoning_details":[{"type":"reasoning.text", "text":"tok-value-123456", "signature":"sig"}]})];
-        let changed = Redactor::new(vec!["tok-value-123456".into()]);
-        prepare_reasoning_replay(&mut wire, &changed, url, "m");
-        assert_eq!(wire[0]["reasoning"], "key [REDACTED]");
-        assert!(wire[0].get("reasoning_details").is_none());
-    }
     use crate::core::record::Cwd;
     use std::collections::HashMap;
 
