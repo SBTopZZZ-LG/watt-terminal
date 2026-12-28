@@ -80,7 +80,9 @@ jobs:
       - run: npx tsc --noEmit
         if: needs.scope.outputs.run_checks == 'true'
 
-      - run: npm test
+      # Vitest discovers scripts/mock/provider.test.mjs alongside frontend tests.
+      - name: Frontend and mock provider tests
+        run: npm test
         if: needs.scope.outputs.run_checks == 'true'
 
       - run: npm run build

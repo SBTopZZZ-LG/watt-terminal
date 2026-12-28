@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { afterAll, beforeAll, test } from 'vitest';
+import { createProvider, scenario } from './provider.mjs';
+
+let server, url;
+beforeAll(async () => {
+  server = createProvider();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  url = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
+});
+afterAll(() => { server.closeAllConnections(); server.close(); });
+const request = (text, extra = {}) => ({ messages: [{ role: 'user', content: text }], stream: true, ...extra });
+const post = body => fetch(url, { method: 'POST', body: JSON.stringify(body) });
+
+test('script advances using this turn’s tool results, independently of earlier turns', () => {
+  const messages = [{ role: 'user', content: 'mock:question' }, { role: 'tool', content: 'old' }, { role: 'user', content: 'mock:todo' }];
+  assert.equal(scenario({ messages }).call.name, 'todo_write');
+  messages.push({ role: 'tool', content: 'first' });
+  assert.equal(scenario({ messages }).call.args.items[1].status, 'completed');
+  messages.push({ role: 'tool', content: 'second' });
+  assert.match(scenario({ messages }).text, /second/);
+});
+
+test('multipart text and arbitrary tool arguments are preserved', () => {
+  const result = scenario(request([{ type: 'text', text: 'mock:tool get_screen {"lines":4}' }, { type: 'image_url', image_url: {} }]));
+  assert.deepEqual(result.call, { name: 'get_screen', args: { lines: 4 } });
+  assert.match(scenario(request('mock:tool get_screen {')).text, /valid JSON/);
+});
+
+test('stream emits split tool calls and a finish marker', async () => {
+  const response = await post(request('mock:question'));
+  assert.equal(response.status, 200);
+  const events = (await response.text()).split('\n\n').filter(Boolean).map(line => line.slice(6));
+  assert.equal(events.pop(), '[DONE]');
+  const chunks = events.map(JSON.parse);
+  const calls = chunks.flatMap(c => c.choices[0].delta.tool_calls ?? []);
+  assert.equal(calls[0].function.name, 'ask_user');
+  assert.equal(JSON.parse(calls.map(c => c.function.arguments).join('')).questions.length, 2);
+  assert.equal(chunks.at(-1).choices[0].finish_reason, 'tool_calls');
+});
+
+test('non-streaming completions and HTTP errors use provider shapes', async () => {
+  const completion = await (await post(request('mock:approval', { stream: false }))).json();
+  assert.equal(completion.choices[0].message.tool_calls[0].function.name, 'run_command');
+  const failure = await post(request('mock:http-429'));
+  assert.equal(failure.status, 429);
+  assert.match((await failure.json()).error.message, /429/);
+});
+
+test('image rejection succeeds on retry without the image', async () => {
+  const withImage = request([{ type: 'text', text: 'mock:vision' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }]);
+  assert.equal((await post(withImage)).status, 400);
+  const retry = await (await post(request('mock:vision', { stream: false }))).json();
+  assert.match(retry.choices[0].message.content, /without images/);
+});
+
+test('stream failures and idle streams are controllable', async () => {
+  const failure = await (await post(request('mock:stream-error'))).text();
+  assert.match(failure, /Partial response/);
+  assert.match(failure, /Scripted stream failure/);
+  const controller = new AbortController();
+  const idle = await fetch(url, { method: 'POST', body: JSON.stringify(request('mock:timeout')), signal: controller.signal });
+  assert.equal(idle.status, 200);
+  controller.abort();
+});
+
+test('tool conversations advance independently when requests are interleaved', async () => {
+  const first = request('mock:todo', { stream: false });
+  const second = request('mock:terminal', { stream: false });
+  const readCall = async body => (await (await post(body)).json()).choices[0].message.tool_calls[0].function;
+  assert.equal((await readCall(first)).name, 'todo_write');
+  assert.equal((await readCall(second)).name, 'list_terminals');
+  first.messages.push({ role: 'tool', content: 'first completed' });
+  assert.equal(JSON.parse((await readCall(first)).arguments).items[1].status, 'completed');
+  assert.equal((await readCall(second)).name, 'list_terminals');
+  second.messages.push({ role: 'tool', content: 'first completed' });
+  assert.equal((await readCall(second)).name, 'get_cwd');
+});
+
+test('bad requests and unsupported routes fail without stopping the provider', async () => {
+  const bad = await fetch(url, { method: 'POST', body: '{' });
+  assert.equal(bad.status, 400);
+  const missing = await fetch(url.replace('/v1/chat/completions', '/missing'));
+  assert.equal(missing.status, 404);
+  const next = await post(request('mock:stream', { stream: false }));
+  assert.equal(next.status, 200);
+  assert.match((await next.json()).choices[0].message.content, /Mock complete/);
+});
+
+test('malformed and disconnected scenarios return failures followed by a healthy reply', async () => {
+  const invalid = await post(request('mock:malformed'));
+  assert.equal(await invalid.text(), 'not json');
+  await assert.rejects(post(request('mock:disconnect')));
+  const next = await post(request('mock:empty', { stream: false }));
+  assert.equal((await next.json()).choices[0].message.content, '');
+});
