@@ -1,0 +1,4 @@
+interface:
+  display_name: "PathWeaver"
+  short_description: "Model UI state and generate reproducible test paths"
+  default_prompt: "Use $pathweaver to model a UI feature and generate seeded test paths with stable endpoints."
