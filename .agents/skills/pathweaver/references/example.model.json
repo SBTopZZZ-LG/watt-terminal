@@ -1,0 +1,117 @@
+{
+  "name": "Fictional local tool registry and chat stub",
+  "version": "1",
+  "confidence": "assumed",
+  "evidence": "Illustrative fixture only. All actions are hypothetical and local.",
+  "initial_state": {"tool.exists": false, "tool.enabled": false},
+  "stable_states": [{"tool.exists": false, "tool.enabled": false}],
+  "invariants": {
+    "no_ghost_tool": {
+      "when": {"tool.exists": false},
+      "require": {"tool.enabled": false},
+      "description": "A missing tool cannot be enabled."
+    }
+  },
+  "actions": {
+    "create": {
+      "type": "primitive", "scope": "registry",
+      "description": "Create a disabled tool in an empty test registry.",
+      "confidence": "assumed", "risk": "low",
+      "preconditions": {"tool.exists": false},
+      "set": {"tool.exists": true},
+      "postconditions": {"tool.exists": true, "tool.enabled": false},
+      "observe": ["The fixture row appears with a disabled status."],
+      "effects": {"creates": ["fixture"], "writes": ["tool.exists"]},
+      "repeat_policy": "only_if_state_changes", "repeat_keys": ["tool.exists"],
+      "cleanup": ["remove"]
+    },
+    "enable": {
+      "type": "primitive", "scope": "registry",
+      "description": "Enable the fixture tool.",
+      "confidence": "assumed", "risk": "low",
+      "preconditions": {"tool.exists": true, "tool.enabled": false},
+      "set": {"tool.enabled": true},
+      "postconditions": {"tool.enabled": true},
+      "observe": ["The registry switch is on and the chat picker lists the fixture."],
+      "effects": {"writes": ["tool.enabled"], "influences": ["chat"], "emits": ["picker.refresh"]},
+      "repeat_policy": "only_if_state_changes", "repeat_keys": ["tool.enabled"],
+      "cleanup": ["disable"]
+    },
+    "disable": {
+      "type": "primitive", "scope": "registry",
+      "description": "Disable the fixture without removing it.",
+      "confidence": "assumed", "risk": "low",
+      "preconditions": {"tool.exists": true, "tool.enabled": true},
+      "set": {"tool.enabled": false},
+      "postconditions": {"tool.enabled": false, "tool.exists": true},
+      "observe": ["The switch is off and the picker no longer offers new invocations."],
+      "effects": {"writes": ["tool.enabled"], "influences": ["chat"], "emits": ["picker.refresh"]},
+      "repeat_policy": "only_if_state_changes", "repeat_keys": ["tool.enabled"]
+    },
+    "remove": {
+      "type": "primitive", "scope": "registry",
+      "description": "Remove only the disabled fixture owned by this run.",
+      "confidence": "assumed", "risk": "medium",
+      "preconditions": {"tool.exists": true, "tool.enabled": false},
+      "set": {"tool.exists": false},
+      "postconditions": {"tool.exists": false},
+      "observe": ["The fixture row disappears after refresh."],
+      "effects": {"deletes": ["fixture"], "writes": ["tool.exists"]},
+      "repeat_policy": "only_if_state_changes", "repeat_keys": ["tool.exists"]
+    },
+    "invoke": {
+      "type": "primitive", "scope": "chat",
+      "description": "Use the chat stub to call the local fixture once.",
+      "confidence": "assumed", "risk": "low",
+      "preconditions": {"tool.enabled": true, "tool.exists": true},
+      "set": {}, "postconditions": {"tool.enabled": true},
+      "observe": ["Exactly one call reaches the stub and the response appears in chat."],
+      "effects": {"reads": ["tool.enabled"], "emits": ["stub.call"]},
+      "repeat_policy": "limited", "limit": 2, "coverage": ["chat.success"]
+    },
+    "retry_disabled": {
+      "type": "primitive", "scope": "chat",
+      "description": "Request the disabled fixture by ID through the stub's always-available command field.",
+      "confidence": "assumed", "risk": "low",
+      "negative": true, "expected_error": "tool_disabled",
+      "preconditions": {"tool.exists": true, "tool.enabled": false},
+      "set": {}, "postconditions": {"tool.enabled": false, "tool.exists": true},
+      "observe": ["The tool_disabled error appears and the stub call counter stays unchanged."],
+      "effects": {"reads": ["tool.enabled"]},
+      "repeat_policy": "never", "coverage": ["chat.disabled_rejection"]
+    },
+    "provision": {
+      "type": "composite", "scope": "registry",
+      "description": "Make a fresh tool available to chat.",
+      "confidence": "assumed", "risk": "low",
+      "preconditions": {"tool.exists": false},
+      "steps": ["create", "enable"],
+      "postconditions": {"tool.exists": true, "tool.enabled": true},
+      "effects": {"creates": ["fixture"], "writes": ["tool.exists", "tool.enabled"], "influences": ["chat"]},
+      "repeat_policy": "only_if_state_changes", "cleanup": ["disable", "remove"]
+    },
+    "lifecycle": {
+      "type": "composite", "scope": "registry",
+      "description": "Exercise provisioning and teardown in isolation.",
+      "confidence": "assumed", "risk": "medium",
+      "preconditions": {"tool.exists": false},
+      "steps": ["provision", "disable", "remove"],
+      "postconditions": {"tool.exists": false, "tool.enabled": false},
+      "effects": {"creates": ["fixture"], "writes": ["tool.exists", "tool.enabled"], "deletes": ["fixture"]},
+      "repeat_policy": "never", "coverage": ["registry.lifecycle"],
+      "cleanup": ["disable", "remove"]
+    },
+    "revoke_access": {
+      "type": "composite", "scope": "chat",
+      "description": "Compare a successful call with a rejected call after revocation.",
+      "confidence": "assumed", "risk": "medium",
+      "preconditions": {"tool.exists": false},
+      "steps": ["provision", "invoke", "disable", "retry_disabled", "remove"],
+      "postconditions": {"tool.exists": false, "tool.enabled": false},
+      "observe": ["The stub received exactly one call across the two requests."],
+      "effects": {"creates": ["fixture"], "writes": ["tool.exists", "tool.enabled"], "deletes": ["fixture"]},
+      "repeat_policy": "never", "coverage": ["registry.chat.revocation"],
+      "cleanup": ["disable", "remove"]
+    }
+  }
+}

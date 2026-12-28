@@ -21,6 +21,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "mock": "node scripts/mock/launch.mjs",
     "build": "tsc && vite build",
     "test": "vitest run",
     "test:all": "node scripts/test-all.mjs",

@@ -1,0 +1,19 @@
+{
+  "identifier": "dev.watt.terminal.mock",
+  "app": {
+    "windows": [
+      {
+        "title": "Watt — Mock Mode",
+        "width": 800,
+        "height": 600,
+        "minWidth": 800,
+        "minHeight": 600,
+        "decorations": false,
+        "dragDropEnabled": false,
+        "generalAutofillEnabled": false,
+        "allowLinkPreview": false,
+        "devtools": false
+      }
+    ]
+  }
+}

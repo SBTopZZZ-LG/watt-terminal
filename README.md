@@ -39,6 +39,8 @@ npm install
 npm run tauri dev
 ```
 
+For an isolated development profile and scripted local LLM responses, run `npm run mock`. See [mock mode](scripts/mock/README.md) for scenarios and terminal safety.
+
 To keep manual runs away from your real `~/.zsh_history`, point the shell at another file with `WATT_HISTFILE`:
 
 ```sh
