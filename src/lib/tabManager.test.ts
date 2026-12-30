@@ -15,6 +15,11 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('./tab', () => ({
   TabController: class {
     dispose() {}
+    fitToContainer = Object.assign(vi.fn(async () => {}), {
+      pause: vi.fn(async () => {}),
+      resume: vi.fn(),
+      isPaused: vi.fn(() => false),
+    });
     snapshot: { owner: string | null; signal: unknown } = { owner: null, signal: null };
     getSnapshot() {
       return this.snapshot;
@@ -46,6 +51,25 @@ describe('TabManager chat channels', () => {
   beforeEach(() => {
     invoke.mockReset();
     invoke.mockImplementation(async () => undefined);
+  });
+
+  it('pauses existing and newly created terminal fitters, then resumes them all', async () => {
+    const manager = new TabManager();
+    const first = manager.ensure('t1');
+    let finish!: () => void;
+    vi.mocked(first.fitToContainer.pause).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const pausing = manager.pauseFits();
+    const second = manager.ensure('t2');
+    expect(second.fitToContainer.pause).toHaveBeenCalledOnce();
+    let drained = false;
+    void pausing.then(() => { drained = true; });
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    finish();
+    await pausing;
+    manager.resumeFits();
+    expect(first.fitToContainer.resume).toHaveBeenCalledOnce();
+    expect(second.fitToContainer.resume).toHaveBeenCalledOnce();
   });
 
   it('reserves closing tabs so concurrent closes cannot remove the last tab', async () => {

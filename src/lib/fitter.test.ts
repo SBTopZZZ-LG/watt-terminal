@@ -92,6 +92,29 @@ describe('createFitter', () => {
     expect(f.ptyCalls).toEqual([SIZE_A, SIZE_B]);
     expect(f.termCalls).toEqual([SIZE_A, SIZE_B]);
   });
+
+  it('keeps the grid unchanged if a resize fails while pausing, and retries the latest size after resume', async () => {
+    const f = fake(SIZE_A);
+    const fit = createFitter(f.deps);
+    const first = fit();
+    await tick();
+    const paused = fit.pause();
+    f.proposal.size = SIZE_B;
+    const error = new Error('resize failed');
+    f.settle[0](error);
+    await Promise.all([first, paused]);
+    await fit();
+    expect(f.errors).toEqual([error]);
+    expect(f.termCalls).toEqual([]);
+    expect(f.ptyCalls).toEqual([SIZE_A]);
+    fit.resume();
+    const resumed = fit();
+    await tick();
+    f.settle[1]();
+    await resumed;
+    expect(f.ptyCalls).toEqual([SIZE_A, SIZE_B]);
+    expect(f.termCalls).toEqual([SIZE_B]);
+  });
   it('resizes the PTY, then xterm, when the container differs from xterm', async () => {
     const f = fake(SIZE_A);
     const fit = createFitter(f.deps);

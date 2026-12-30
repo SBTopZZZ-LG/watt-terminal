@@ -201,6 +201,19 @@ export function chatSwitchRefusal(s: ChatSwitchState): string | null {
   return null;
 }
 
+/** Selecting the current chat is accepted even while a switch to another chat would be refused. */
+export function chatSelection(current: string, target: string, state: ChatSwitchState):
+  { kind: 'current' | 'switch' } | { kind: 'refused'; reason: string } {
+  if (current === target) return { kind: 'current' };
+  const reason = chatSwitchRefusal(state);
+  return reason === null ? { kind: 'switch' } : { kind: 'refused', reason };
+}
+
+/** Keep fullscreen and its paused terminal fits when selecting a different chat is refused. */
+export function selectChatFromStrip(target: string, fullscreen: boolean, select: (id: string) => boolean, exitFullscreen: () => void): void {
+  if (select(target) && fullscreen) exitFullscreen();
+}
+
 /** Why a chat cannot close now (the last one never closes; a busy one is refused by the backend too), or null when it can. */
 export function chatCloseRefusal(label: string, s: { count: number; busy: boolean }): string | null {
   if (s.count <= 1) {

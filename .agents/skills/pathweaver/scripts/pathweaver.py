@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from pw_engine import generate, replay, settings, digest
+from pw_engine import generate, replay, settings, digest, step_signature, known_failure_prefixes
 from pw_model import validate_model
 
 
@@ -95,9 +95,18 @@ def record(model, ledger, batch, result):
         step = result["failed_step"]
         if status == "passed" or type(step) is not int or not 1 <= step <= len(plan["steps"]):
             raise ValueError("invalid failed_step")
+    run = dict(result, actions=plan["actions"], seed=cfg["seed"])
+    # These fields are derived from replay, never accepted from feedback.
+    run.pop("failed_prefix", None)
+    run.pop("resolved_failures", None)
     if status == "passed":
         ledger["covered"] = sorted(set(ledger["covered"]) | set(plan["predicted_coverage"]))
-    ledger["runs"].append(dict(result, actions=plan["actions"], seed=cfg["seed"]))
+        signature = step_signature(plan["steps"])
+        run["resolved_failures"] = [digest(prefix) for prefix in known_failure_prefixes(ledger)
+                                    if signature[:len(prefix)] == prefix]
+    elif "failed_step" in result:
+        run["failed_prefix"] = step_signature(plan["steps"][:result["failed_step"]])
+    ledger["runs"].append(run)
     return ledger
 
 
@@ -117,6 +126,8 @@ def parser():
             p.add_argument("name")
             continue
         p.add_argument("model")
+        p.add_argument("--reachability-limit", type=int, default=256,
+                       help="maximum distinct states for validation diagnostics (1..100000)")
         if command in ("generate", "check"):
             p.add_argument("--config", help="generation options JSON")
             p.add_argument("--seed", type=int, help="override config seed")
@@ -136,7 +147,7 @@ def run(args):
         return dict(name=args.name, version="1", initial_state={}, stable_states=[],
                     actions={}, invariants={})
     model = read(args.model)
-    warnings = validate_model(model)
+    warnings = validate_model(model, args.reachability_limit)
     identity = digest(model)
     info = dict(model_sha256=identity, version=model["version"], warnings=warnings)
     if cmd == "validate":
@@ -149,8 +160,13 @@ def run(args):
         catalogue = {a["type"] + ":" + name for name, a in model["actions"].items()}
         catalogue.update("invariant:" + i for i in model.get("invariants", {}))
         catalogue.update("tag:" + tag for a in model["actions"].values() for tag in a.get("coverage", []))
+        failures = known_failure_prefixes(ledger)
         return info | dict(runs=len(ledger["runs"]), covered=ledger["covered"],
-                           uncovered=sorted(catalogue - set(ledger["covered"])))
+                           uncovered=sorted(catalogue - set(ledger["covered"])),
+                           attempted_failed_actions=sorted({prefix[-1]["action"] for prefix in failures
+                                                            if isinstance(prefix[-1], dict) and
+                                                            isinstance(prefix[-1].get("action"), str)}),
+                           known_failed_prefixes=len(failures))
     cfg = settings(read(args.config) if args.config else {})
     if args.seed is not None:
         cfg["seed"] = args.seed

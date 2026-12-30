@@ -41,7 +41,7 @@ import { borderActive, borderLevel } from './lib/agentControl';
 import type { BorderLevel } from './lib/agentControl';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, transcriptReducer } from './lib/transcript';
 import type { TranscriptItem } from './lib/transcript';
-import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, placeChat, reduceBackgroundEvent, releaseChat, restoredChats } from './lib/chats';
+import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSelection, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, placeChat, reduceBackgroundEvent, releaseChat, restoredChats, selectChatFromStrip } from './lib/chats';
 import type { ChatRecord } from './lib/chats';
 import { chatBodyShown, loadPanelLayout, panelReducer, panelView, savePanelLayout } from './lib/panelLayout';
 import type { Container, PanelAction } from './lib/panelLayout';
@@ -1590,15 +1590,13 @@ export default function App() {
 
   /** Shows another chat. Refused (a notice; the text stays in the bar) while a side command, a switch or a send is in flight. */
   const switchChat = (target: string) => {
-    if (target === chatIdRef.current) {
-      return;
+    const selection = chatSelection(chatIdRef.current, target, { sideBusy: sideBusyRef.current, switching: switching.current, pending: pendingOps.current > 0 });
+    if (selection.kind === 'refused') {
+      dispatchTranscript({ type: 'notice', text: selection.reason, muted: true });
+      return false;
     }
-    const refusal = chatSwitchRefusal({ sideBusy: sideBusyRef.current, switching: switching.current, pending: pendingOps.current > 0 });
-    if (refusal !== null) {
-      dispatchTranscript({ type: 'notice', text: refusal, muted: true });
-      return;
-    }
-    swapTo(target, true);
+    if (selection.kind === 'switch') swapTo(target, true);
+    return true;
   };
   // The latest switchChat, for a step that runs after an await (newChat): its closure then holds the state as it is now.
   const switchLatest = useRef(switchChat);
@@ -2520,7 +2518,7 @@ export default function App() {
             thinking={transcript.thinking}
             approvalPending={pendingApproval !== null}
           >
-            {(stripChats.length > 1 || chatFullscreen) && <ChatStrip chats={stripChats} activeId={chatId} onSelect={(id) => { if (chatFullscreen) exitChatFullscreen(); switchChat(id); }} onClose={closeChat} />}
+            {(stripChats.length > 1 || chatFullscreen) && <ChatStrip chats={stripChats} activeId={chatId} onSelect={(id) => selectChatFromStrip(id, chatFullscreen, switchChat, exitChatFullscreen)} onClose={closeChat} />}
             {chatFindOpen && <ChatFindBar focusToken={chatFindToken} onClose={closeChatFind} />}
             <Transcript
               items={transcript.items}

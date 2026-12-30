@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   backgroundAttention,
   CHAT_SWITCH_PENDING,
@@ -7,6 +7,7 @@ import {
   chatBadges,
   chatCloseRefusal,
   chatLabel,
+  chatSelection,
   chatSwitchRefusal,
   emptyRecord,
   nextActiveAfterClose,
@@ -15,6 +16,7 @@ import {
   releaseChat,
   restoredChatOrder,
   restoredChats,
+  selectChatFromStrip,
 } from './chats';
 import type { ChatRecord } from './chats';
 import { transcriptReducer } from './transcript';
@@ -256,6 +258,35 @@ describe('chatSwitchRefusal', () => {
     expect(chatSwitchRefusal({ ...calm, sideBusy: true })).toBe(CHAT_SWITCH_SIDE_BUSY);
     expect(chatSwitchRefusal({ ...calm, switching: true })).toBe(CHAT_SWITCH_SWITCHING);
     expect(chatSwitchRefusal({ ...calm, pending: true })).toBe(CHAT_SWITCH_PENDING);
+  });
+});
+
+describe('chat selection', () => {
+  const idle = { sideBusy: false, switching: false, pending: false };
+
+  it('accepts a different chat only when switching is allowed', () => {
+    expect(chatSelection('a', 'b', idle)).toEqual({ kind: 'switch' });
+    expect(chatSelection('a', 'b', { ...idle, sideBusy: true })).toEqual({ kind: 'refused', reason: CHAT_SWITCH_SIDE_BUSY });
+    expect(chatSelection('a', 'b', { ...idle, switching: true })).toEqual({ kind: 'refused', reason: CHAT_SWITCH_SWITCHING });
+    expect(chatSelection('a', 'b', { ...idle, pending: true })).toEqual({ kind: 'refused', reason: CHAT_SWITCH_PENDING });
+  });
+
+  it('accepts the current chat even when a different chat is blocked', () => {
+    expect(chatSelection('a', 'a', { sideBusy: true, switching: true, pending: true })).toEqual({ kind: 'current' });
+  });
+
+  it('exits fullscreen only after the selection is accepted', () => {
+    const calls: string[] = [];
+    const exit = vi.fn(() => { calls.push('exit'); });
+    const refused = vi.fn((id: string) => { calls.push(id); return false; });
+    selectChatFromStrip('b', true, refused, exit);
+    expect(calls).toEqual(['b']);
+    expect(exit).not.toHaveBeenCalled();
+    const accepted = vi.fn((id: string) => { calls.push(id); return true; });
+    selectChatFromStrip('a', true, accepted, exit);
+    expect(calls).toEqual(['b', 'a', 'exit']);
+    selectChatFromStrip('b', false, accepted, exit);
+    expect(exit).toHaveBeenCalledTimes(1);
   });
 });
 
