@@ -14,6 +14,60 @@ def matches(state, conditions):
                for k, v in conditions.items())
 
 
+
+def guard_keys(expr):
+    """State keys referenced by a validated guard expression."""
+    op, value = next(iter(expr.items()))
+    if op in ("all", "any"):
+        return set().union(*(guard_keys(child) for child in value))
+    if op == "not":
+        return guard_keys(value)
+    return {operand["key"] for operand in value if "key" in operand}
+
+
+def guard_matches(state, expr, observed=None):
+    """Evaluate a validated guard, optionally collecting keys actually evaluated."""
+    op, value = next(iter(expr.items()))
+    if op == "all":
+        return all(guard_matches(state, child, observed) for child in value)
+    if op == "any":
+        return any(guard_matches(state, child, observed) for child in value)
+    if op == "not":
+        return not guard_matches(state, value, observed)
+    if observed is not None:
+        observed.update(x["key"] for x in value if "key" in x)
+    left, right = (state[x["key"]] if "key" in x else x["value"] for x in value)
+    if op == "eq":
+        return type(left) is type(right) and left == right
+    return isinstance(left, str) and isinstance(right, str) and right in left
+
+
+def _guard(expr, where, known, depth=0):
+    _require(depth <= 32, f"{where}: guard exceeds maximum depth of 32")
+    _require(isinstance(expr, dict) and len(expr) == 1, f"{where}: expected single guard operator")
+    op, value = next(iter(expr.items()))
+    _require(op in ("all", "any", "not", "eq", "contains"), f"{where}: unknown guard operator {op!r}")
+    if op in ("all", "any"):
+        _require(isinstance(value, list) and value, f"{where}.{op}: expected nonempty list")
+        for child in value:
+            _guard(child, where, known, depth + 1)
+    elif op == "not":
+        _guard(value, where, known, depth + 1)
+    else:
+        _require(isinstance(value, list) and len(value) == 2, f"{where}.{op}: expected two operands")
+        for operand in value:
+            _require(isinstance(operand, dict) and len(operand) == 1 and
+                     next(iter(operand)) in ("key", "value"), f"{where}.{op}: invalid operand")
+            if "key" in operand:
+                _require(isinstance(operand["key"], str) and operand["key"] in known,
+                         f"{where}.{op}: unknown state key {operand['key']!r}")
+            else:
+                _require(type(operand["value"]) in (str, int, bool) or operand["value"] is None,
+                         f"{where}.{op}: expected scalar literal")
+                if op == "contains":
+                    _require(isinstance(operand["value"], str), f"{where}.contains: literal must be string")
+
+
 def check_invariants(model, state):
     return sorted(i for i, inv in model.get("invariants", {}).items()
                   if matches(state, inv.get("when", {})) and not matches(state, inv["require"]))
@@ -63,8 +117,10 @@ def _metadata(obj, where):
                  f"{where}: invalid confidence")
 
 
-def validate_model(model):
+def validate_model(model, reachability_limit=256):
     """Raise ValueError for malformed models. Return bounded diagnostic warnings."""
+    _require(type(reachability_limit) is int and 1 <= reachability_limit <= 100000,
+             "reachability_limit must be 1..100000")
     _fields(model, {"name", "version", "initial_state", "stable_states", "actions"},
             {"invariants", "description", "confidence", "evidence"}, "model")
     _string(model["name"], "name")
@@ -91,7 +147,7 @@ def validate_model(model):
     required = {"type", "scope", "description", "preconditions", "postconditions",
                 "effects", "repeat_policy", "confidence"}
     optional = {"evidence", "coverage", "cleanup", "risk", "weight", "limit", "boundary",
-                "negative", "expected_error", "observe", "parameters", "repeat_keys"}
+                "negative", "expected_error", "observe", "parameters", "repeat_keys", "guard"}
     for name, action in actions.items():
         _key(name, "action id")
         _require(isinstance(action, dict), f"{name}: expected object")
@@ -103,6 +159,8 @@ def validate_model(model):
         _key(action["scope"], f"{name}.scope")
         for field in ("preconditions", "postconditions"):
             _state(action[field], f"{name}.{field}", known)
+        if "guard" in action:
+            _guard(action["guard"], f"{name}.guard", known)
         if kind == "primitive":
             _state(action["set"], f"{name}.set", known)
         else:
@@ -181,12 +239,12 @@ def validate_model(model):
         effects = action["effects"]
         if set(effects.get("creates", [])) - set(effects.get("deletes", [])) and not action.get("cleanup"):
             warnings.append(f"{name}: creates resources without cleanup")
-    # Explore up to 256 distinct states. Ignore repetition policies for reachability.
+    # Explore up to the configured state limit. Ignore repetition policies for reachability.
     faults = set()
 
     def apply(name, state):
         action = actions[name]
-        if not matches(state, action["preconditions"]):
+        if not matches(state, action["preconditions"]) or ("guard" in action and not guard_matches(state, action["guard"])):
             return None
         result = dict(state)
         if action["type"] == "primitive":
@@ -208,7 +266,9 @@ def validate_model(model):
     queue = [dict(initial)]
     seen = {json.dumps(initial, sort_keys=True)}
     reached = set()
+    explored = 0
     for state in queue:
+        explored += 1
         for name in sorted(actions):
             result = apply(name, state)
             if result is None:
@@ -216,8 +276,8 @@ def validate_model(model):
             reached.add(name)
             key = json.dumps(result, sort_keys=True)
             if key not in seen:
-                if len(seen) >= 256:
-                    warnings.append("reachability capped at 256 states; unreachable warnings may be incomplete")
+                if len(seen) >= reachability_limit:
+                    warnings.append(f"reachability capped: explored {explored} states, discovered {len(seen)} (limit {reachability_limit}); unreachable diagnostics are incomplete")
                     return warnings + sorted(faults)
                 seen.add(key)
                 queue.append(result)

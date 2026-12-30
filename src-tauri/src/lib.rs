@@ -2718,6 +2718,58 @@ mod tests {
     }
 
     #[test]
+    fn saved_approval_follows_conversation_across_reopen_and_nested_shell_levels() {
+        let tmp = core::settings::test_support::TempDir::new();
+        let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
+        let chat = Chat::new("main").unwrap();
+        let a = chat.conversation.id();
+        let b = agent_loop::new_conversation_id().unwrap();
+        let redactor = Redactor::new(Vec::new());
+        for (id, text) in [(&a, "fixture A"), (&b, "fixture B")] {
+            let turn = FinishedTurn {
+                conversation_id: id,
+                messages: vec![json!({"role": "user", "content": text})],
+                todos: Vec::new(), model: None, cwd: None, in_turn: false, context: None, remember: false,
+            };
+            assert!(save_turn(&store, turn, &redactor, TurnEnv { local_host: "fixture", home: None }, 1).unwrap().is_some());
+        }
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::Off);
+        assert!(store.ui.load().unwrap().bypass_conversations.is_empty());
+        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::On);
+        assert_eq!(store.ui.load().unwrap().bypass_conversations, [a.clone()].into_iter().collect());
+
+        // The same persistence and restore operations used by load_conversation, without creating a GUI.
+        let open = |id: &str, chat: &Chat, store: &Persist| {
+            let resumed = resume(store, id).unwrap();
+            let bypass = store.ui.load().unwrap().bypass_conversations.contains(id);
+            chat.conversation.restore(id.to_string(), resumed.history, resumed.todos, resumed.in_turn);
+            restore_conversation_approval(chat, bypass);
+        };
+        open(&b, &chat, &store);
+        assert_eq!(chat.conversation.id(), b);
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::Off);
+        assert!(store.ui.load().unwrap().bypass_conversations.contains(&a));
+        open(&a, &chat, &store);
+        assert_eq!(chat.conversation.id(), a);
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::On);
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY + 1), AutoState::Suspended);
+        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::On);
+
+        // A fresh backend and store represent process restart; this checks saved data, not GUI startup.
+        let reopened_store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
+        let reopened_chat = Chat::new("main").unwrap();
+        open(&a, &reopened_chat, &reopened_store);
+        assert_eq!(reopened_chat.approvals.auto_state(LOCAL_KEY), AutoState::On);
+        open(&b, &reopened_chat, &reopened_store);
+        assert_eq!(reopened_chat.approvals.auto_state(LOCAL_KEY), AutoState::Off);
+        open(&a, &reopened_chat, &reopened_store);
+        change_conversation_approval(&reopened_chat, LOCAL_KEY, Some(&reopened_store), false).unwrap();
+        assert_eq!(reopened_chat.approvals.auto_state(LOCAL_KEY), AutoState::Off);
+        assert!(reopened_store.ui.load().unwrap().bypass_conversations.is_empty());
+    }
+
+    #[test]
     fn deleting_a_conversation_removes_its_mode_and_resets_the_live_gate() {
         let tmp = core::settings::test_support::TempDir::new();
         let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));

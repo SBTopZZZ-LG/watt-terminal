@@ -5,7 +5,7 @@ import hashlib
 import json
 import random
 
-from pw_model import matches, check_invariants
+from pw_model import matches, check_invariants, guard_matches, guard_keys
 
 
 DEFAULTS = dict(seed=42069, path_count=5, min_depth=1, max_depth=10, scope=[],
@@ -27,9 +27,12 @@ def digest(obj):
 
 
 def settings(options):
-    if not isinstance(options, dict) or options.keys() - DEFAULTS.keys():
-        raise ValueError(f"expected options from {sorted(DEFAULTS)}")
+    optional = {"avoid_known_failures"}
+    if not isinstance(options, dict) or options.keys() - DEFAULTS.keys() - optional:
+        raise ValueError(f"expected options from {sorted(DEFAULTS.keys() | optional)}")
     cfg = DEFAULTS | options
+    if "avoid_known_failures" in cfg and type(cfg["avoid_known_failures"]) is not bool:
+        raise ValueError("wrong type for avoid_known_failures")
     for key, default in DEFAULTS.items():
         if type(cfg[key]) is not type(default):
             raise ValueError(f"wrong type for {key}")
@@ -100,6 +103,7 @@ def allowed(action, name, t, cfg, nested):
             raise Blocked(f"{name}: {reason}")
 
     require(matches(t.state, action["preconditions"]), "preconditions")
+    require("guard" not in action or guard_matches(t.state, action["guard"]), "guard")
     require(not cfg["scope"] or any(scoped(action["scope"], s) for s in cfg["scope"]), "scope")
     require(cfg["allow_low_confidence"] or action["confidence"] in ("observed", "inferred"),
             "confidence")
@@ -124,7 +128,11 @@ def allowed(action, name, t, cfg, nested):
 def transition(t, name, action, before, after, catalogue):
     # A guard can simply mean that the UI is free again. Score explicit consumption only.
     reads = set(action["effects"].get("reads", []))
-    inputs = reads | action["preconditions"].keys()
+    guard_inputs = set()
+    if "guard" in action:
+        guard_matches(before, action["guard"], guard_inputs)
+    inputs = reads | action["preconditions"].keys() | guard_inputs
+    context_inputs = inputs | (guard_keys(action["guard"]) if "guard" in action else set())
     step = len(t.steps) + 1
     for key in sorted(inputs & t.writers.keys()):
         for source, source_step in t.writers[key]:
@@ -134,13 +142,14 @@ def transition(t, name, action, before, after, catalogue):
             t.state_links.append(dict(source=source, source_step=source_step, target=name,
                                       target_step=step, key=key, value=before[key],
                                       kind="dependency" if dependency else "ordering",
-                                      basis="effects.reads" if dependency else "preconditions"))
+                                      basis=("effects.reads" if dependency else
+                                             "preconditions" if key in action["preconditions"] else "guard")))
             if dependency:
                 t.coverage.add(f"interaction:{source}>{name}")
     for key in action["set"]:
         if not matches(before, {key: after[key]}):
             t.writers[key] = ((name, step),)
-    keys = (inputs | action["set"].keys()) & before.keys()
+    keys = (context_inputs | action["set"].keys()) & before.keys()
     context = {k: before[k] for k in keys}
     t.coverage.add(f"transition:{name}:{canonical(context)}")
 
@@ -222,7 +231,32 @@ def gain(tokens, strategy):
     return sum(weights.get(k.split(":", 1)[0], 1) for k in tokens)
 
 
-def walk(model, cfg, rng, covered, blocked):
+def step_signature(steps):
+    return [{"action": step["action"], "parents": step["parents"], "before": step["before"]}
+            for step in steps]
+
+
+def known_failure_prefixes(ledger):
+    active = {}
+    for run in ledger["runs"]:
+        resolved = run.get("resolved_failures", [])
+        if not isinstance(resolved, list) or not all(isinstance(item, str) for item in resolved):
+            raise ValueError("malformed resolved failure list")
+        for identity in resolved:
+            active.pop(identity, None)
+        prefix = run.get("failed_prefix")
+        if prefix is not None:
+            if (not isinstance(prefix, list) or not prefix or
+                any(not isinstance(step, dict) or set(step) != {"action", "parents", "before"} or
+                    not isinstance(step["action"], str) or not isinstance(step["parents"], list) or
+                    not all(isinstance(parent, str) for parent in step["parents"]) or
+                    not isinstance(step["before"], dict) for step in prefix)):
+                raise ValueError("malformed failed prefix")
+            active[digest(prefix)] = prefix
+    return list(active.values())
+
+
+def walk(model, cfg, rng, covered, blocked, failures):
     t = start(model, cfg)
     strategy = cfg["strategy"]
     target = rng.randint(cfg["min_depth"], cfg["max_depth"])
@@ -234,6 +268,10 @@ def walk(model, cfg, rng, covered, blocked):
                 apply(model, cfg, candidate, name)
             except Blocked as exc:
                 blocked[str(exc)] += 1
+                continue
+            signature = step_signature(candidate.steps)
+            if any(len(signature) >= len(prefix) and signature[:len(prefix)] == prefix for prefix in failures):
+                blocked[f"{name}: known failed prefix"] += 1
                 continue
             weight = 1 if strategy == "random" else action.get("weight", 1)
             if strategy not in ("random", "weighted_random"):
@@ -258,13 +296,14 @@ def generate(model, cfg, ledger):
     covered = set(ledger["covered"])
     chosen, seen = [], set()
     strategy = cfg["strategy"]
+    failures = known_failure_prefixes(ledger) if cfg.get("avoid_known_failures", False) else []
     # Within-batch reservations only. Never add predictions to the persisted ledger.
     for _ in range(cfg["path_count"]):
         best, best_score = None, -1
         blocked = Counter()
         duplicates = redundant = 0
         for _ in range(cfg["attempts_per_path"]):
-            for t in walk(model, cfg, rng, covered, blocked):
+            for t in walk(model, cfg, rng, covered, blocked, failures):
                 fresh = t.coverage - covered
                 if tuple(t.actions) in seen:
                     duplicates += 1
