@@ -1010,6 +1010,16 @@ fn auto_compact(service: Option<&SettingsService>) -> bool {
     service.and_then(|s| s.agent_settings().ok()).is_none_or(|agent| agent.auto_compact)
 }
 
+/// The context limit for a side call on `chat` with `settings`: the smaller of the configured limit and the one learned
+/// for `settings.model`, with either side optional (same rule as `LlmAgent::effective_limit`).
+fn effective_limit_for(chat: &Chat, settings: &LlmSettings) -> Option<u32> {
+    let learned = lock(&chat.conversation.learned_limits()).get(&settings.model).copied();
+    match (settings.context_limit, learned) {
+        (Some(configured), Some(learned)) => Some(configured.min(learned)),
+        (configured, learned) => configured.or(learned),
+    }
+}
+
 /// Starts one background compaction job on a std thread named `compaction`. The side call uses the job's own cancel
 /// token, never the turn's, so cancelling the turn does not abort summarization. The finisher takes `turn_cancel`,
 /// checks the chat is still open, and either leaves the summary Ready (while busy) or applies, saves and emits `done`
@@ -1026,11 +1036,13 @@ fn spawn_compaction(
     store: Option<Arc<Persist>>,
     tab: Option<Arc<Tab>>,
 ) {
-    let _ = thread::Builder::new().name("compaction".into()).spawn(move || {
-        let input = side::summarizer_input(&snapshot, side::budget_chars(settings.context_limit, 1024));
-        let request = format!(
-            "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
-        );
+    let input = side::summarizer_input(&snapshot, side::budget_chars(effective_limit_for(&chat, &settings), 1024));
+    let request = format!(
+        "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
+    );
+    let spawned_chat = chat.clone();
+    let spawned_job = job;
+    let spawned = thread::Builder::new().name("compaction".into()).spawn(move || {
         let result = tauri::async_runtime::block_on(
             SideCall::new(&client, &settings, &conversation_id, 1024, cancel)
                 .ask(side::SUMMARY_SYSTEM, vec![json!({"role": "user", "content": request})], Duration::from_secs(90)),
@@ -1079,6 +1091,14 @@ fn spawn_compaction(
             }
         }
     });
+    if let Err(e) = spawned {
+        let message = format!(
+            "Automatic compaction failed: could not start the compaction task ({e}). Send a message to continue with older context trimmed, or retry compaction."
+        );
+        if spawned_chat.conversation.compaction().finish_err(spawned_job, message.clone()) {
+            spawned_chat.send_agent(&AgentEvent::Compaction { phase: "failed", message: Some(message) });
+        }
+    }
 }
 
 /// Writes the images of a message to the attachment store, before the message is recorded. Without a store there is
@@ -1282,15 +1302,17 @@ async fn agent_message(
             Some(agent) => agent::run_reply(agent, &message, &ctx),
             None => agent::run_reply(&mut MockAgent, &message, &ctx),
         }
-        // The history is final now. The end of a turn is saved as finished, whether it completed, was cancelled, or
-        // failed. Then the turn is ended (frees the slot), and only then `Done` is sent: a message the user sends on the
-        // back of `Done` finds the agent free. The guard above is fired here, so it does not end the turn a second time.
+        // The history is final now. A summary that finished while the turn was ending is applied before the save (still
+        // inside the busy turn, so no step is mid-flight), so disk and the next message see the compacted form. The
+        // end-of-turn is saved as finished, whether it completed, was cancelled, or failed. Then the turn is ended (frees
+        // the slot), and only then `Done` is sent: a message the user sends on the back of `Done` finds the agent free.
+        // The guard above is fired here, so it does not end the turn a second time. The finisher still handles a summary
+        // that completes after the turn ends.
+        worker.apply_ready_idle();
         if let (Some(agent), Some(store), Some(state)) = (llm.as_ref(), store.as_ref(), saved.as_ref()) {
             save_conversation(store, worker_tab.as_ref().and_then(|tab| tab.session.cwd()), state, agent.redactor(), false);
         }
         end.fire();
-        // A summary that finished while the turn was ending is applied now, before `Done`, so the next message sees it.
-        worker.apply_ready_idle();
         emit(AgentEvent::Done);
     });
     if let Err(e) = spawned {
@@ -1877,7 +1899,7 @@ async fn ask_btw(
         Ok((chosen.0, client))
     })
     .await?;
-    let mut messages = side::conversation_context(&snapshot, side::budget_chars(llm_settings.context_limit, 1200));
+    let mut messages = side::conversation_context(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 1200));
     messages.push(json!({"role": "user", "content": text}));
     let answer = SideCall::new(&client, &llm_settings, &old_id, 1200, cancel)
         .ask(side::BTW_SYSTEM, messages, Duration::from_secs(90))
@@ -1903,9 +1925,7 @@ async fn suggest_name(
     let end = OnDrop::new({ let chat = chat.clone(); move || chat.end_turn(&Touched::default()) });
     // The snapshot leaves the locks before any await.
     let snapshot = lock(&history).snapshot();
-    let limit = lock(&chat.conversation.last_usage()).clone().and_then(|u| u.limit);
-    let context = side::conversation_context(&snapshot, side::budget_chars(limit, 64));
-    if context.is_empty() {
+    if side::conversation_context(&snapshot, side::budget_chars(None, 64)).is_empty() {
         return Err("There is nothing to name yet.".into());
     }
     // Reading a saved model touches the Keychain, so it runs on the blocking pool.
@@ -1917,7 +1937,8 @@ async fn suggest_name(
         Ok((chosen.0, client))
     })
     .await?;
-    let mut messages = context;
+    let mut messages =
+        side::conversation_context(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 64));
     messages.push(json!({"role": "user", "content": "Name this conversation."}));
     let reply = SideCall::new(&client, &llm_settings, &old_id, 1024, cancel)
         .ask(side::TITLE_SYSTEM, messages, Duration::from_secs(90))
@@ -1943,9 +1964,7 @@ async fn suggest_prompts(
     // The snapshot leaves the lock before any await.
     let history = chat.conversation.history();
     let snapshot = lock(&history).snapshot();
-    let limit = lock(&chat.conversation.last_usage()).clone().and_then(|u| u.limit);
-    let mut messages = side::conversation_context(&snapshot, side::budget_chars(limit, 200));
-    if messages.is_empty() {
+    if side::conversation_context(&snapshot, side::budget_chars(None, 200)).is_empty() {
         return Ok(Vec::new());
     }
     // Reading a saved model touches the Keychain, so it runs on the blocking pool.
@@ -1957,6 +1976,8 @@ async fn suggest_prompts(
         Ok((chosen.0, client))
     })
     .await?;
+    let mut messages =
+        side::conversation_context(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 200));
     messages.push(json!({"role": "user", "content": "Suggest the next messages I might send."}));
     let reply = SideCall::new(&client, &llm_settings, &old_id, 200, Arc::new(TurnCancel::new()))
         .ask(side::SUGGEST_SYSTEM, messages, Duration::from_secs(20))
@@ -2001,7 +2022,7 @@ async fn compact_conversation(
     })
     .await?;
     let old_title = old_title.unwrap_or_else(|| conversations::derive_title(&snapshot));
-    let input = side::summarizer_input(&snapshot, side::budget_chars(llm_settings.context_limit, 1024));
+    let input = side::summarizer_input(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 1024));
     let request = format!(
         "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
     );
@@ -2099,6 +2120,16 @@ async fn retry_compaction(
     Ok(())
 }
 
+/// Best-effort redactor for a fork: the active model's known secrets when a model is configured, else only the
+/// credential-shaped patterns. Reading settings touches the Keychain, so callers run this on the blocking pool.
+fn fork_redactor(service: Option<&SettingsService>, conversation_id: &str) -> Redactor {
+    choose_llm(service)
+        .ok()
+        .flatten()
+        .map(|(llm, _)| llm.redactor(conversation_id))
+        .unwrap_or_else(|| Redactor::new(Vec::new()))
+}
+
 /// Forks the live conversation: the same messages, todos and context usage under a new id, with the old
 /// conversation's attachment files copied. No model call, so no model needs to be configured. The old conversation
 /// stays untouched. Refused while busy, and when the history has no user message yet.
@@ -2108,6 +2139,7 @@ async fn fork_conversation(
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
     persist: State<'_, PersistState>,
+    settings: State<'_, SettingsState>,
 ) -> Result<LoadedConversation, String> {
     // The save records the terminal's directory, so the chat's default terminal is needed too.
     let (chat, tab) = chat_and_default(&reg, &chats, &chat_id)?;
@@ -2133,6 +2165,11 @@ async fn fork_conversation(
     let copier = store.clone();
     let (from, to) = (old_id.clone(), new_id.clone());
     blocking(move || copier.conversations.attachments().copy_conversation(&from, &to).map_err(io_err)).await?;
+    // Reading the active model touches the Keychain, so it runs on the blocking pool. A missing model or a settings
+    // read failure only drops the known secrets; credential-shaped patterns still apply and the fork still succeeds.
+    let service = settings.0.clone();
+    let redactor_id = old_id.clone();
+    let redactor = blocking(move || Ok(fork_redactor(service.as_deref(), &redactor_id))).await?;
     let cwd = tab.as_ref().and_then(|tab| tab.session.cwd()).map(|c| (c.host, c.path));
     let saver = store.clone();
     let saver_id = new_id.clone();
@@ -2142,9 +2179,6 @@ async fn fork_conversation(
     let remember = remembers_last(&chat.id);
     let title = side::suffixed_title(&old_title, " (fork)");
     let saved_title = blocking(move || {
-        // No model is configured for a fork, so nothing secret is known: the credential-shaped patterns still apply,
-        // and anything already stored was scrubbed when it was first saved.
-        let redactor = Redactor::new(Vec::new());
         let save = SideSave {
             id: saver_id.clone(),
             messages: saver_messages,
@@ -2181,10 +2215,10 @@ fn export_conversation(chat_id: String, chats: State<'_, ChatReg>) -> Result<Str
     Ok(export::markdown(&lock(&chat.conversation.history()).snapshot()))
 }
 
-/// What a delete reports: whether a live conversation was among those deleted and was reset to a new one.
+/// What a delete reports: the ids of the chats whose live conversation was reset to a new one.
 #[derive(Serialize)]
 struct DeleteResult {
-    deleted_live: bool,
+    reset_chats: Vec<String>,
 }
 
 /// Deletes saved conversations (`target`: one id, or `None`: all of them) and resets the live conversations that
@@ -2192,9 +2226,9 @@ struct DeleteResult {
 /// the busy check to the end of the reset, as `begin_turn` and `new_conversation` do, so no turn starts in between.
 /// `chats` must be in lock order (see `in_lock_order`).
 /// A reset live conversation gets a new id, so a later save cannot write a deleted conversation back. The reset
-/// happens even when the file deletion fails part way, for the same reason. Returns whether a live conversation was
+/// happens even when the file deletion fails part way, for the same reason. Returns the ids of the chats that were
 /// reset.
-fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> Result<bool, String> {
+fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> Result<Vec<String>, String> {
     let _turns: Vec<_> = chats.iter().map(|chat| lock(&chat.turn_cancel)).collect();
     if chats.iter().any(|chat| chat.agent_busy.load(Ordering::SeqCst)) {
         return Err(BUSY_REFUSAL.into());
@@ -2203,12 +2237,12 @@ fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> R
         Some(id) => store.conversations.delete(id),
         None => store.conversations.delete_all(),
     };
-    let mut reset = false;
+    let mut reset = Vec::new();
     for chat in chats {
         if target.is_none_or(|id| chat.conversation.id() == id) {
             chat.conversation.reset().map_err(io_err)?;
             chat.approvals.set_auto_approve(false, LOCAL_KEY);
-            reset = true;
+            reset.push(chat.id.clone());
         }
     }
     deleted.map_err(|e| e.to_string())?;
@@ -2220,9 +2254,9 @@ fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> R
 }
 
 /// Deletes a saved conversation. Deleting one that does not exist is not an error. When the deleted conversation is the
-/// live one, the live conversation is reset (see `delete_saved`) and the remembered last conversation is forgotten.
-/// Otherwise, when it was the remembered last conversation, that is forgotten too. A failure to forget is logged, not
-/// returned. Refused while the agent is working.
+/// live one, the live conversation is reset (see `delete_saved`). The remembered last conversation is forgotten if it is
+/// the deleted one, whether or not a live conversation was reset. A failure to forget is logged, not returned. Refused
+/// while the agent is working.
 #[tauri::command]
 async fn delete_conversation(
     id: String,
@@ -2232,16 +2266,11 @@ async fn delete_conversation(
     let store = persist.get()?;
     let chats = in_lock_order(chats.snapshot());
     blocking(move || {
-        let deleted_live = delete_saved(&chats, &store, Some(&id))?;
-        let remembered = if deleted_live {
-            store.forget_last().map(|_| ())
-        } else {
-            store.forget_if_last(&id).map(|_| ())
-        };
-        if let Err(e) = remembered {
+        let reset_chats = delete_saved(&chats, &store, Some(&id))?;
+        if let Err(e) = store.forget_if_last(&id).map(|_| ()) {
             eprintln!("watt: the last conversation was not forgotten ({e})");
         }
-        Ok(DeleteResult { deleted_live })
+        Ok(DeleteResult { reset_chats })
     })
     .await
 }
@@ -2267,11 +2296,11 @@ async fn delete_all_conversations(
     let store = persist.get()?;
     let chats = in_lock_order(chats.snapshot());
     blocking(move || {
-        let deleted_live = delete_saved(&chats, &store, None)?;
+        let reset_chats = delete_saved(&chats, &store, None)?;
         if let Err(e) = store.forget_last() {
             eprintln!("watt: the last conversation was not forgotten ({e})");
         }
-        Ok(DeleteResult { deleted_live })
+        Ok(DeleteResult { reset_chats })
     })
     .await
 }
@@ -2915,11 +2944,113 @@ mod tests {
         let tmp = core::settings::test_support::TempDir::new();
         let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
         let chat = Arc::new(Chat::new("main").unwrap());
+        let other = Arc::new(Chat::new("c1").unwrap());
         let id = chat.conversation.id();
+        let other_id = other.conversation.id();
         change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
-        assert!(delete_saved(std::slice::from_ref(&chat), &store, Some(&id)).unwrap());
+        let chats = in_lock_order(vec![chat.clone(), other.clone()]);
+        assert_eq!(delete_saved(&chats, &store, Some(&id)).unwrap(), vec!["main".to_string()]);
+        assert_ne!(chat.conversation.id(), id, "the deleted chat was reset");
+        assert_eq!(other.conversation.id(), other_id, "a chat that did not hold the id was left alone");
         assert!(!chat.approvals.auto_approve());
         assert!(!store.ui.load().unwrap().bypass_conversations.contains(&id));
+    }
+
+    #[test]
+    fn effective_limit_for_sides_uses_the_smaller_of_configured_and_learned() {
+        let chat = Chat::new("main").unwrap();
+        let settings = |context_limit| LlmSettings {
+            chat_url: String::new(),
+            api_key: String::new(),
+            model: "model".into(),
+            headers: Vec::new(),
+            stream: false,
+            max_tokens: None,
+            context_limit,
+            extra: None,
+        };
+        assert_eq!(effective_limit_for(&chat, &settings(None)), None);
+        assert_eq!(effective_limit_for(&chat, &settings(Some(100_000))), Some(100_000));
+        chat.conversation.learned_limits().lock().unwrap().insert(settings(None).model.clone(), 4_000);
+        assert_eq!(effective_limit_for(&chat, &settings(None)), Some(4_000));
+        assert_eq!(effective_limit_for(&chat, &settings(Some(100_000))), Some(4_000));
+        assert_eq!(effective_limit_for(&chat, &settings(Some(2_000))), Some(2_000));
+    }
+
+    #[test]
+    fn fork_redactor_scrubs_active_secrets_in_the_saved_fork() {
+        use crate::core::settings::secrets::{MemoryStore, Secrets};
+        use crate::core::settings::{HeaderEntry, Model, ModelSource, Provider, save as save_settings};
+        use std::collections::BTreeMap;
+
+        const KEY: &str = "DUMMY-fork-api-key-0123456789abcdef";
+        const HEADER: &str = "DUMMY-fork-header-fedcba9876543210";
+
+        let tmp = core::settings::test_support::TempDir::new();
+        let config = tmp.path().join("config");
+        let settings = crate::core::settings::Settings {
+            providers: vec![Provider {
+                id: "acme".into(),
+                name: "Acme".into(),
+                chat_url: "https://api.acme.test/v1/chat/completions".into(),
+                models_url: None,
+                headers: vec![HeaderEntry {
+                    name: "X-Lab".into(),
+                    value: String::new(),
+                    secret: true,
+                    previous_name: None,
+                }],
+                stream: false,
+                max_tokens: None,
+                models: vec![Model {
+                    id: "big".into(),
+                    context_limit: None,
+                    provider_context: None,
+                    vision: None,
+                    source: ModelSource::Custom,
+                    variants: Vec::new(),
+                    sampling: Default::default(),
+                }],
+            }],
+            default_model: Some(ModelRef { provider_id: "acme".into(), model_id: "big".into(), variant: None }),
+            ..crate::core::settings::Settings::default()
+        };
+        save_settings(&config, &settings).unwrap();
+        let mut blob = BTreeMap::new();
+        blob.insert("provider.acme.api_key", KEY);
+        blob.insert("provider.acme.header.x-lab", HEADER);
+        let store = MemoryStore::with_blob(&serde_json::to_string(&blob).unwrap());
+        let service = SettingsService::new(&config, Arc::new(Secrets::new(Box::new(store))));
+        let redactor = fork_redactor(Some(&service), "ses_00000000000000000000000000000000");
+        let message = json!({"role": "user", "content": format!("token {KEY} and header {HEADER}")});
+        assert!(!redactor.redact(message["content"].as_str().unwrap()).contains(KEY));
+        assert!(!redactor.redact(message["content"].as_str().unwrap()).contains(HEADER));
+
+        let persist = Persist::new(&config, &tmp.path().join("data"));
+        let meta = save_side(
+            &persist,
+            None,
+            SideSave {
+                id: "ses_00000000000000000000000000000001".into(),
+                messages: vec![message],
+                todos: Vec::new(),
+                model: Some("big".into()),
+                context: None,
+                remember: false,
+            },
+            &redactor,
+        )
+        .unwrap();
+        let saved = json!(resume(&persist, &meta.id).unwrap().history.snapshot()).to_string();
+        assert!(!saved.contains(KEY), "the active api key must not reach the fork file");
+        assert!(!saved.contains(HEADER), "a resolved header secret must not reach the fork file");
+        assert!(saved.contains("[REDACTED]"));
+
+        // No model configured: the fallback redactor still applies credential-shaped patterns.
+        let no_model = SettingsService::new(&tmp.path().join("empty"), Arc::new(Secrets::new(Box::new(MemoryStore::default()))));
+        assert!(fork_redactor(Some(&no_model), "ses_00000000000000000000000000000000")
+            .redact("API_KEY=sk-0123456789abcdef0123456789abcdef")
+            .contains("[REDACTED:api_key]"));
     }
 
     #[test]

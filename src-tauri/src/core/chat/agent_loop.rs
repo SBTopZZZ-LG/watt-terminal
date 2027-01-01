@@ -1104,7 +1104,7 @@ impl LlmAgent {
         ctx.emit(AgentEvent::Thinking { active: true });
         let before = ContextUsage {
             trimmed,
-            ..context::usage(&breakdown, &lock_calibration(&self.calibration), self.context_limit, self.max_tokens)
+            ..context::usage(&breakdown, &lock_calibration(&self.calibration), self.effective_limit(), self.max_tokens)
         };
         self.emit_usage(ctx, before.clone());
         let result = if self.stream {

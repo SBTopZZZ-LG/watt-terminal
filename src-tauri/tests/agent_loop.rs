@@ -3096,7 +3096,7 @@ fn an_overflow_that_names_the_limit_is_retried_at_it_and_the_learned_limit_appli
     ]);
     let conv = Conversation::new().unwrap();
     conv.restore(conv.id(), long_history(12), Vec::new(), false);
-    let s = LlmSettings { max_tokens: Some(512), ..settings(&provider.url, false) };
+    let s = LlmSettings { max_tokens: Some(512), context_limit: Some(1_000_000), ..settings(&provider.url, false) };
     // Two model calls are allowed. The failed one is not charged, so the tool round and the answer both fit.
     let limits = LimitsSettings { max_model_calls: 2, model_calls_unlimited: false, ..LimitsSettings::default() };
     let events = turn(&mut agent_for(&s, &conv, Arc::new(TurnCancel::new())).with_limits(limits), &FakeTools::default(), &auto_gate(), "now");
@@ -3110,6 +3110,12 @@ fn an_overflow_that_names_the_limit_is_retried_at_it_and_the_learned_limit_appli
     assert!(body_of(&requests[2])["messages"][0]["content"].as_str().unwrap().contains(TRIM_NOTE), "the next call of the turn is trimmed up front");
     assert_eq!(texts(&events), ["done"], "the turn ends with the answer, not a stop at the call cap");
     assert_eq!(conv.learned_limits().lock().unwrap().get(MODEL), Some(&named));
+    let reported = usages(&events);
+    assert_eq!(reported[0].limit, Some(1_000_000), "before learning, usage reports the configured limit");
+    assert!(
+        reported.iter().skip(1).all(|u| u.limit == Some(named)),
+        "after the overflow retry, emitted usage reports the learned limit, not the configured one"
+    );
 
     // The next turn is trimmed before its first request: no failed call is needed to learn the limit again.
     let limits = LimitsSettings { max_model_calls: 2, model_calls_unlimited: false, ..LimitsSettings::default() };
@@ -3118,6 +3124,10 @@ fn an_overflow_that_names_the_limit_is_retried_at_it_and_the_learned_limit_appli
     assert_eq!(requests.len(), 4);
     assert!(body_of(&requests[3])["messages"][0]["content"].as_str().unwrap().contains(TRIM_NOTE));
     assert_eq!(texts(&events), ["next"]);
+    assert!(
+        usages(&events).iter().all(|u| u.limit == Some(named)),
+        "the next turn reports the learned limit from its first call"
+    );
 }
 
 #[test]
