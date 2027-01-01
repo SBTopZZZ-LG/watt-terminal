@@ -280,3 +280,26 @@ export function restoredChats(infos: readonly RestoredChat[]): { order: string[]
   }
   return { order, records };
 }
+
+/**
+ * Applies the `reset_chats` of a saved-conversation delete to the hidden chats' records. `shownReset` says the shown chat's
+ * live conversation was reset (its own state is reset by the caller); every other chat in `resetIds` gets an empty record,
+ * since a deleted live conversation was replaced by a new one on the backend. Other records are untouched, and no record
+ * is dropped. Returns a new map without changing `records`.
+ */
+export function chatsResetByDelete(
+  records: ReadonlyMap<string, ChatRecord>,
+  resetIds: readonly string[],
+  shown: string,
+): { shownReset: boolean; records: Map<string, ChatRecord> } {
+  const next = new Map(records);
+  let shownReset = false;
+  for (const id of resetIds) {
+    if (id === shown) {
+      shownReset = true;
+    } else if (next.has(id)) {
+      next.set(id, emptyRecord());
+    }
+  }
+  return { shownReset, records: next };
+}

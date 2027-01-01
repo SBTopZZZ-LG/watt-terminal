@@ -194,10 +194,18 @@ describe('SkillsSection', () => {
     expect(failed).not.toContain('Loading skills...');
   });
 
-  it('shows a save error and turns the switches off while a save runs', () => {
+  it('shows a save error and turns the mutating controls off while a save runs', () => {
     expect(render({ saveError: 'skill folder 1 is empty' })).toContain('skill folder 1 is empty');
     const saving = render({ saving: true });
     expect(saving.split('disabled=""').length).toBeGreaterThan(4);
+    expect(saving).toMatch(/<label for="[^"]*-approval">Loading a skill<\/label>\s*<select[^>]*disabled=""/);
+    expect(saving).toMatch(/disabled=""[^>]*>Add folder<\/button>/);
+    expect(saving).toMatch(/disabled=""[^>]*>Reset to defaults<\/button>/);
+    expect(saving).toMatch(/disabled=""[^>]*>Refresh<\/button>/);
+    expect(saving).toMatch(/disabled=""[^>]*aria-label="Edit [^"]*"/);
+    expect(saving).toMatch(/disabled=""[^>]*aria-label="Remove [^"]*"/);
+    expect(saving).toMatch(/<input type="checkbox"[^>]*disabled=""[^>]*\/>\s*Use/);
+    expect(saving).toMatch(/<select aria-label="Loading review-pr" disabled="">/);
   });
 
   it('Refresh is off while a read runs', () => {

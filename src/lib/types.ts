@@ -357,9 +357,9 @@ export interface LoadedConversation {
   context: ContextUsage | null;
 }
 
-/** What a saved-conversation delete reports. `deleted_live` is true when the live conversation was reset to a new one. */
+/** What a saved-conversation delete reports: the ids of the chats whose live conversation was reset to a new one. */
 export interface DeleteResult {
-  deleted_live: boolean;
+  reset_chats: string[];
 }
 
 export type Dock = 'left' | 'right';

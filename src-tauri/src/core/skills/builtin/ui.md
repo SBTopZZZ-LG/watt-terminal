@@ -88,7 +88,7 @@ Settings, then “Terminal”:
 - The tabs a chat sees are that chat's terminals only. Each chat has its own transcript, conversation and terminals; images and skills follow the shown chat. The shell tools and the six file tools take a `terminal` argument naming the terminal; the default is the chat's first terminal. Each file call reads or writes in the named terminal's project folder, but project instructions, skills, environment notes and the saved working directory still come from the default terminal. File results are not tagged with a terminal.
 
 ## Terminal, chat and tab menus
-- Right-click in the terminal: “Copy” with a selection, “Paste” when the terminal accepts paste, “Select all”, “Find in terminal”, “Clear terminal” at an idle prompt off the alternate screen, and “Scroll to bottom”.
+- Right-click in the terminal: “Copy” with a selection, “Paste” when the terminal accepts paste, “Select all”, “Find in terminal”, “Clear terminal” at an idle prompt off the alternate screen while the agent is not running a turn, and “Scroll to bottom”.
 - Right-click in the chat: “Copy”, “Copy message” on a message, “Select all”, “Find in chat”, plus “Copy code”, “Copy input”, “Copy output”, “Copy JSON” and “Copy link” on the matching part. A text field's menu has “Cut”, “Copy”, “Paste” and “Select all”; a chip has “Copy value”.
 - Right-click a terminal tab: the assignment (“Make visible to agent” / “Move to this chat” / “Hide from agent”), “Restart” (only for an exited shell), “Dismiss signal” (only with a signal), and “Close” (not the last tab).
 

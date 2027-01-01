@@ -237,14 +237,14 @@ export const api = {
   getAttachment(chatId: string, sha256: string, mime: string) {
     return invoke<string>('get_attachment', { chatId, sha256, mime });
   },
-  /** Deletes a saved conversation. Refused while the agent is busy. `deleted_live` says the live conversation was reset. */
+  /** Deletes a saved conversation. Refused while the agent is busy. `reset_chats` lists the chats whose live conversation was reset. */
   deleteConversation(id: string) {
     return invoke<DeleteResult>('delete_conversation', { id });
   },
   renameConversation(id: string, title: string) {
     return invoke<ConversationMeta>('rename_conversation', { id, title });
   },
-  /** Deletes every saved conversation. Refused while the agent is busy. The live conversation is reset. */
+  /** Deletes every saved conversation. Refused while the agent is busy. `reset_chats` lists the chats whose live conversation was reset. */
   deleteAllConversations() {
     return invoke<DeleteResult>('delete_all_conversations');
   },

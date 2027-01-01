@@ -8,6 +8,7 @@ import {
   chatCloseRefusal,
   chatLabel,
   chatSwitchRefusal,
+  chatsResetByDelete,
   emptyRecord,
   nextActiveAfterClose,
   placeChat,
@@ -352,5 +353,45 @@ describe('restoredChats', () => {
     expect(records.get('c2')!.transcript.items).toEqual([]);
     expect(records.get('c3')!.transcript.compaction).toBe('failed');
     expect(records.get('c3')!.transcript.items).toEqual([{ id: 1, kind: 'compaction_failed', message: 'Summarizer timed out.' }]);
+  });
+});
+
+describe('chatsResetByDelete', () => {
+  it('resets hidden chats in resetIds to emptyRecord and leaves the rest and the input map untouched', () => {
+    const main = busyRecord();
+    const c2 = busyRecord();
+    const c3 = busyRecord();
+    const records = new Map<string, ChatRecord>([['main', main], ['c2', c2], ['c3', c3]]);
+    const result = chatsResetByDelete(records, ['c2'], 'main');
+    expect(result.shownReset).toBe(false);
+    expect(result.records).not.toBe(records);
+    expect(result.records.size).toBe(3);
+    expect(result.records.get('main')).toBe(main);
+    expect(result.records.get('c3')).toBe(c3);
+    expect(result.records.get('c2')).toEqual(emptyRecord());
+    expect(records.get('c2')).toBe(c2);
+  });
+
+  it('flags the shown chat as reset without changing its record here', () => {
+    const main = busyRecord();
+    const c2 = busyRecord();
+    const records = new Map<string, ChatRecord>([['main', main], ['c2', c2]]);
+    const result = chatsResetByDelete(records, ['main'], 'main');
+    expect(result.shownReset).toBe(true);
+    expect(result.records.get('main')).toBe(main);
+    expect(result.records.get('c2')).toBe(c2);
+  });
+
+  it('handles a delete that resets several chats, and one that resets none', () => {
+    const records = new Map<string, ChatRecord>([['main', busyRecord()], ['c2', busyRecord()], ['c3', busyRecord()]]);
+    const all = chatsResetByDelete(records, ['main', 'c2', 'c3', 'unknown'], 'main');
+    expect(all.shownReset).toBe(true);
+    expect(all.records.size).toBe(3);
+    expect(all.records.get('c2')).toEqual(emptyRecord());
+    expect(all.records.get('c3')).toEqual(emptyRecord());
+    const none = chatsResetByDelete(records, [], 'main');
+    expect(none.shownReset).toBe(false);
+    expect(none.records.get('main')).toBe(records.get('main'));
+    expect(none.records.get('c2')).toBe(records.get('c2'));
   });
 });

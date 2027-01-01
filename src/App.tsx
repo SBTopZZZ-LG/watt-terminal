@@ -41,7 +41,7 @@ import { borderActive, borderLevel } from './lib/agentControl';
 import type { BorderLevel } from './lib/agentControl';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, transcriptReducer } from './lib/transcript';
 import type { TranscriptItem } from './lib/transcript';
-import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, placeChat, reduceBackgroundEvent, releaseChat, restoredChats, restoredCompactionEvent } from './lib/chats';
+import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, chatsResetByDelete, emptyRecord, nextActiveAfterClose, placeChat, reduceBackgroundEvent, releaseChat, restoredChats, restoredCompactionEvent } from './lib/chats';
 import type { ChatRecord } from './lib/chats';
 import { chatBodyShown, loadPanelLayout, panelReducer, panelView, savePanelLayout } from './lib/panelLayout';
 import type { Container, PanelAction } from './lib/panelLayout';
@@ -2086,16 +2086,24 @@ export default function App() {
     }
   };
 
-  /** The live conversation was deleted from the History view: the backend started a new one, so the chat is reset to match. */
-  const liveDeleted = () => {
+  /** A delete from the History view reset the live conversations of one or more chats; reset each chat to match. */
+  const chatsReset = (resetChats: string[]) => {
     const chat = chatIdRef.current;
-    epoch.current += 1;
-    clearQueue();
-    dispatchTranscript({ type: 'conversation_reset' });
-    // Its unsent text is dropped with it (see InputBar's draftDiscard), not saved under the deleted id.
-    setDiscardDraft((d) => d + 1);
-    setConversationId(null);
-    refreshStatus(chat);
+    const hiddenReset = resetChats.some((id) => id !== chat && chatRecords.current.has(id));
+    const { shownReset, records } = chatsResetByDelete(chatRecords.current, resetChats, chat);
+    chatRecords.current = records;
+    if (hiddenReset) {
+      bumpChats();
+    }
+    if (shownReset) {
+      epoch.current += 1;
+      clearQueue();
+      dispatchTranscript({ type: 'conversation_reset' });
+      // Its unsent text is dropped with it (see InputBar's draftDiscard), not saved under the deleted id.
+      setDiscardDraft((d) => d + 1);
+      setConversationId(null);
+      refreshStatus(chat);
+    }
   };
 
   /** A conversation was deleted from the History view (or all of them). What was kept for it goes too. */
@@ -2583,7 +2591,7 @@ export default function App() {
                     groupBy={historyGroupBy}
                     onGroupBy={setGroupBy}
                     onOpen={openConversation}
-                    onLiveDeleted={liveDeleted}
+                    onChatsReset={chatsReset}
                     onDeleted={conversationDeleted}
                     onClose={closeHistory}
                   />
