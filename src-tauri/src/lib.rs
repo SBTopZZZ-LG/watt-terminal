@@ -30,6 +30,7 @@ use crate::core::env::{env_setting, home_dir};
 use crate::core::approval::{self, ApprovalPolicy, ManualPolicy, SendKeysMemory};
 use crate::core::chat::agent_loop::{self, Conversation, LastUsage, LlmAgent, LlmSettings, USER_AGENT};
 use crate::core::chat::commands::{self, CommandCatalog};
+use crate::core::chat::compaction::{self, CompactionInfo, Spawner};
 use crate::core::chat::instructions;
 use crate::core::chat::questions;
 use crate::core::chat::side::{self, SideCall};
@@ -361,7 +362,43 @@ impl Chat {
             return Err("the agent is still working on the previous message".into());
         }
         *slot = Some(cancel.clone());
+        // A summary that finished while the chat was idle is applied on the next turn's first step (no save needed:
+        // the turn's own checkpoints and end-of-turn save write the rewritten history).
+        self.apply_ready_locked();
         Ok((self.conversation.history(), self.conversation.todos(), self.conversation.id()))
+    }
+
+    /// Applies a ready compaction summary when the agent is idle. Caller holds `turn_cancel`. Emits `Compaction{done}`
+    /// and returns true when a summary was applied.
+    fn apply_ready_locked(&self) -> bool {
+        self.apply_ready_inner(true)
+    }
+
+    /// Same as `apply_ready_locked`, with `emit` letting the idle finisher save before sending `done`.
+    fn apply_ready_inner(&self, emit: bool) -> bool {
+        let Some(pending) = self.conversation.compaction().take_ready() else { return false };
+        let applied = {
+            let history = self.conversation.history();
+            let mut history = lock(&history);
+            history.replace_prefix(pending.boundary, side::compact_seed(&pending.summary))
+        };
+        if !applied {
+            return false;
+        }
+        self.conversation.reset_after_compaction();
+        if emit {
+            self.send_agent(&AgentEvent::Compaction { phase: "done", message: None });
+        }
+        true
+    }
+
+    /// Takes `turn_cancel` and applies a ready summary while idle (agent-thread tail). Does nothing on a closed chat.
+    fn apply_ready_idle(&self) -> bool {
+        let _turn = lock(&self.turn_cancel);
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.apply_ready_locked()
     }
 }
 
@@ -967,6 +1004,83 @@ fn turn_limits(service: Option<&SettingsService>) -> LimitsSettings {
     service.and_then(|s| s.limits_settings().ok()).unwrap_or_default()
 }
 
+/// The per-turn snapshot of `AgentSettings::auto_compact`: on unless the saved setting turns it off (or settings cannot
+/// be read, in which case the default applies).
+fn auto_compact(service: Option<&SettingsService>) -> bool {
+    service.and_then(|s| s.agent_settings().ok()).is_none_or(|agent| agent.auto_compact)
+}
+
+/// Starts one background compaction job on a std thread named `compaction`. The side call uses the job's own cancel
+/// token, never the turn's, so cancelling the turn does not abort summarization. The finisher takes `turn_cancel`,
+/// checks the chat is still open, and either leaves the summary Ready (while busy) or applies, saves and emits `done`
+/// (when idle). A failure emits `Compaction{failed}` as the user-facing message.
+#[allow(clippy::too_many_arguments)]
+fn spawn_compaction(
+    chat: Arc<Chat>,
+    job: u64,
+    cancel: Arc<TurnCancel>,
+    snapshot: Vec<Value>,
+    conversation_id: String,
+    settings: LlmSettings,
+    client: reqwest::Client,
+    store: Option<Arc<Persist>>,
+    tab: Option<Arc<Tab>>,
+) {
+    let _ = thread::Builder::new().name("compaction".into()).spawn(move || {
+        let input = side::summarizer_input(&snapshot, side::budget_chars(settings.context_limit, 1024));
+        let request = format!(
+            "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
+        );
+        let result = tauri::async_runtime::block_on(
+            SideCall::new(&client, &settings, &conversation_id, 1024, cancel)
+                .ask(side::SUMMARY_SYSTEM, vec![json!({"role": "user", "content": request})], Duration::from_secs(90)),
+        );
+        let _turn = lock(&chat.turn_cancel);
+        if chat.closed.load(Ordering::SeqCst) {
+            chat.conversation.compaction().abort();
+            return;
+        }
+        let compaction = chat.conversation.compaction();
+        match result {
+            Ok(summary) => {
+                if !compaction.finish_ok(job, summary) || chat.agent_busy.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !chat.apply_ready_inner(false) {
+                    return;
+                }
+                if let Some(store) = store.as_ref() {
+                    let state = SavedState {
+                        conversation_id: chat.conversation.id(),
+                        history: chat.conversation.history(),
+                        todos: chat.conversation.todos(),
+                        model: Some(settings.model.clone()),
+                        context: chat.conversation.last_usage(),
+                        remember: remembers_last(&chat.id),
+                    };
+                    let redactor = settings.redactor(&state.conversation_id);
+                    save_conversation(
+                        store,
+                        tab.as_ref().and_then(|tab| tab.session.cwd()),
+                        &state,
+                        &redactor,
+                        false,
+                    );
+                }
+                chat.send_agent(&AgentEvent::Compaction { phase: "done", message: None });
+            }
+            Err(reason) => {
+                let message = format!(
+                    "Automatic compaction failed: {reason}. Send a message to continue with older context trimmed, or retry compaction."
+                );
+                if compaction.finish_err(job, message.clone()) {
+                    chat.send_agent(&AgentEvent::Compaction { phase: "failed", message: Some(message) });
+                }
+            }
+        }
+    });
+}
+
 /// Writes the images of a message to the attachment store, before the message is recorded. Without a store there is
 /// nowhere to keep them, so the message is refused.
 fn write_images(store: Option<&Persist>, conversation_id: &str, images: &[ImageFile]) -> Result<(), String> {
@@ -1003,11 +1117,12 @@ async fn agent_message(
     let prepared = prepare(&attachments.unwrap_or_default())?;
     // Reading a saved model touches the Keychain, so it runs on the blocking pool.
     let service = settings.0.clone();
-    let (chosen, policy, rules, limits) = blocking(move || {
+    let (chosen, policy, rules, limits, auto) = blocking(move || {
         let policy = approval_policy(service.as_deref());
         let rules = turn_rules(service.as_deref());
         let limits = turn_limits(service.as_deref());
-        Ok((choose_llm(service.as_deref())?, policy, rules, limits))
+        let auto = auto_compact(service.as_deref());
+        Ok((choose_llm(service.as_deref())?, policy, rules, limits, auto))
     })
     .await?;
     let cancel = Arc::new(TurnCancel::new());
@@ -1074,7 +1189,7 @@ async fn agent_message(
                 let setup = skill_setup(&app, project_root);
                 let skill_index = Arc::new(blocking(move || Ok(setup.load().0)).await.unwrap_or_else(|_| skills::builtin_index()));
                 let live_state = state_provider(&app, skill_index.clone());
-                let mut agent = LlmAgent::new(client, llm_settings, &conversation_id, history, todos, cancel.clone())
+                let mut agent = LlmAgent::new(client, llm_settings.clone(), &conversation_id, history, todos, cancel.clone())
                     // The note is taken only by a turn that calls the model: a turn that fails to start keeps it.
                     .with_resume_note(chat.conversation.take_resume_note())
                     .with_project_rules(project_rules)
@@ -1091,6 +1206,26 @@ async fn agent_message(
                 if let Some(persist) = store.as_ref() {
                     agent = agent.with_attachments(persist.conversations.attachments().clone());
                 }
+                let spawn_chat = chat.clone();
+                let spawn_client = client.clone();
+                let spawn_settings = llm_settings.clone();
+                let spawn_id = conversation_id.clone();
+                let spawn_store = store.clone();
+                let spawn_tab = tab.clone();
+                let spawner: Spawner = Arc::new(move |job, cancel, snapshot| {
+                    spawn_compaction(
+                        spawn_chat.clone(),
+                        job,
+                        cancel,
+                        snapshot,
+                        spawn_id.clone(),
+                        spawn_settings.clone(),
+                        spawn_client.clone(),
+                        spawn_store.clone(),
+                        spawn_tab.clone(),
+                    );
+                });
+                agent = agent.with_auto_compaction(chat.conversation.compaction(), auto, spawner);
                 (Some(agent), Some(state))
             }
             Err(e) => {
@@ -1154,6 +1289,8 @@ async fn agent_message(
             save_conversation(store, worker_tab.as_ref().and_then(|tab| tab.session.cwd()), state, agent.redactor(), false);
         }
         end.fire();
+        // A summary that finished while the turn was ending is applied now, before `Done`, so the next message sees it.
+        worker.apply_ready_idle();
         emit(AgentEvent::Done);
     });
     if let Err(e) = spawned {
@@ -1912,6 +2049,56 @@ async fn compact_conversation(
     Ok(LoadedConversation { id: new_id, title: saved_title, messages, todos: out_todos, context: None })
 }
 
+/// Retries automatic compaction on the live history, regardless of the setting and whether a turn is running. Unlike
+/// `/compact`, it never takes the turn slot and never changes the conversation id: it just starts a background summary.
+/// Refused while a compaction is running or has a summary ready to apply.
+#[tauri::command]
+async fn retry_compaction(
+    chat_id: String,
+    reg: State<'_, Reg>,
+    chats: State<'_, ChatReg>,
+    persist: State<'_, PersistState>,
+    settings: State<'_, SettingsState>,
+) -> Result<(), String> {
+    let chat = chat_of(&chats, &chat_id)?;
+    // Reading a saved model touches the Keychain, so it runs on the blocking pool.
+    let service = settings.0.clone();
+    let (llm_settings, client) = blocking(move || {
+        let chosen =
+            choose_llm(service.as_deref())?.ok_or_else(|| "No model is configured. Add one in Settings.".to_string())?;
+        let client = agent_loop::shared_client().cloned()?;
+        Ok((chosen.0, client))
+    })
+    .await?;
+    let tab = default_tab(&reg, &chat_id);
+    let store = persist.0.clone();
+    {
+        let _turn = lock(&chat.turn_cancel);
+        if chat.closed.load(Ordering::SeqCst) {
+            return Err(format!("no chat {}", chat.id));
+        }
+        let snapshot = lock(&chat.conversation.history()).snapshot();
+        if !compaction::eligible(&snapshot) {
+            return Err("Nothing to compact yet.".into());
+        }
+        let boundary = snapshot.len();
+        let (job, cancel) = chat.conversation.compaction().begin_retry(boundary)?;
+        chat.send_agent(&AgentEvent::Compaction { phase: "running", message: None });
+        spawn_compaction(
+            chat.clone(),
+            job,
+            cancel,
+            snapshot,
+            chat.conversation.id(),
+            llm_settings,
+            client,
+            store,
+            tab,
+        );
+    }
+    Ok(())
+}
+
 /// Forks the live conversation: the same messages, todos and context usage under a new id, with the old
 /// conversation's attachment files copied. No model call, so no model needs to be configured. The old conversation
 /// stays untouched. Refused while busy, and when the history has no user message yet.
@@ -2466,6 +2653,7 @@ pub fn run() {
             focus_main_window,
             open_devtools,
             compact_conversation,
+            retry_compaction,
             fork_conversation,
             export_conversation,
             approve_tool,
@@ -2656,6 +2844,7 @@ fn close_chat(chat_id: String, reg: State<'_, Reg>, chats: State<'_, ChatReg>) -
         return Err(BUSY_REFUSAL.into());
     }
     chat.closed.store(true, Ordering::SeqCst);
+    chat.conversation.compaction().abort();
     for tab in chat_tabs(&reg, &chat_id) {
         *lock(&tab.owner) = None;
     }
@@ -2672,6 +2861,9 @@ struct ChatInfo {
     busy: bool,
     /// The ids of the terminals the chat owns, oldest first.
     tabs: Vec<String>,
+    /// Whether a compaction is running or failed and needs attention, per chat (`None` when idle).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<CompactionInfo>,
 }
 
 /// Every chat, by id.
@@ -2685,6 +2877,7 @@ fn list_chats(reg: State<'_, Reg>, chats: State<'_, ChatReg>) -> Vec<ChatInfo> {
             conversation_id: chat.conversation.id(),
             busy: chat.agent_busy.load(Ordering::SeqCst),
             tabs: chat_tabs(&reg, &chat.id).iter().map(|tab| tab.id.clone()).collect(),
+            compaction: chat.conversation.compaction().info(),
         })
         .collect()
 }

@@ -1404,7 +1404,7 @@ mod tests {
     fn agent_settings_are_saved_read_back_and_refused_while_broken() {
         let f = fixture();
         assert_eq!(f.service.agent_settings(), Ok(AgentSettings::default()), "no file: continue on a denial");
-        let stop = AgentSettings { on_denied: OnDenied::Stop };
+        let stop = AgentSettings { on_denied: OnDenied::Stop, ..AgentSettings::default() };
         let view = f.service.set_agent(stop).unwrap();
         assert_eq!(view.settings.agent, stop);
         assert_eq!(service_on(&f.dir, &f.store).agent_settings(), Ok(stop), "a new service reads it back");
