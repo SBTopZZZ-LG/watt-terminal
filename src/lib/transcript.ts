@@ -13,6 +13,8 @@ import { olderStart, tailStart } from './transcriptPaging';
 
 export type ToolStatus = 'running' | 'ok' | 'failed';
 export type ApprovalState = 'pending' | 'answering' | 'resolved';
+/** The chat's automatic-compaction state. Null when no compaction is active or awaiting a retry. */
+export type CompactionPhase = 'running' | 'waiting' | 'failed' | null;
 /**
  * A clarification question: `pending` waits for the user, `answering` sent the answers, `resolved` settled, `failed`
  * did not send (retryable), `closed` can no longer be answered (the shell restarted, the turn ended, or a saved call
@@ -69,6 +71,8 @@ export type TranscriptItem =
   | { id: number; kind: 'todo_set'; items: TodoItem[] }
   /** `muted` is a quiet note (the trim note), drawn in the muted colour rather than the warning one. */
   | { id: number; kind: 'notice'; text: string; muted?: boolean }
+  /** An automatic compaction failed: shows the backend's message and a retry button. */
+  | { id: number; kind: 'compaction_failed'; message: string }
   /**
    * The model's reasoning for one model call. Live, it is extended by reasoning_delta events; a reloaded conversation rebuilds
    * it from the stored reasoning (see historyView.ts), with `streaming` false. `streaming` is true while deltas extend it. `startedAt` and `endedAt` are Unix ms, absent when the event had no time.
@@ -98,6 +102,8 @@ export interface Transcript {
   depth: number;
   /** The context usage of the latest model request (the context meter). Null for a new conversation, and until a request runs. */
   context: ContextUsage | null;
+  /** Automatic compaction of older history in this chat. Never counts as a turn (see isBusy). */
+  compaction: CompactionPhase;
   /** A trim note was added in the current turn. Cleared by user_sent, so each turn shows at most one. */
   trimNoted: boolean;
   /**
@@ -130,6 +136,7 @@ export const EMPTY_TRANSCRIPT: Transcript = {
   finished: [],
   depth: 1,
   context: null,
+  compaction: null,
   trimNoted: false,
   callStart: null,
   older: [],
@@ -220,7 +227,7 @@ export function transcriptReducer(t: Transcript, action: TranscriptAction): Tran
       return { ...t, finished: finished.slice(Math.max(0, finished.length - MAX_FINISHED)) };
     }
     case 'user_sent':
-      return add({ ...t, inFlight: t.inFlight + 1, trimNoted: false }, (id) => ({
+      return add({ ...t, inFlight: t.inFlight + 1, trimNoted: false, compaction: t.compaction === 'failed' ? null : t.compaction }, (id) => ({
         id,
         kind: 'user',
         clientId: action.clientId,
@@ -228,7 +235,7 @@ export function transcriptReducer(t: Transcript, action: TranscriptAction): Tran
         ...(action.attachments && action.attachments.length > 0 ? { attachments: action.attachments } : {}),
       }));
     case 'user_steered':
-      return add(t, (id) => ({
+      return add({ ...t, compaction: t.compaction === 'failed' ? null : t.compaction }, (id) => ({
         id,
         kind: 'user',
         text: action.text,
@@ -321,7 +328,7 @@ export function transcriptReducer(t: Transcript, action: TranscriptAction): Tran
       return levelsChanged(t, action.depth);
     case 'conversation_reset':
       // Keeps nextId, so ids stay unique for the React keys of the items that come after. The paging state goes too.
-      return { ...t, items: [], inFlight: 0, thinking: false, todos: [], context: null, trimNoted: false, older: [], paged: false, prevId: 0 };
+      return { ...t, items: [], inFlight: 0, thinking: false, todos: [], context: null, compaction: null, trimNoted: false, older: [], paged: false, prevId: 0 };
     case 'conversation_loaded': {
       // Only the newest chunk is shown; the rest waits in `older`. Every id is used up, even for the items the cap drops.
       const cut = tailStart(action.messages);
@@ -337,6 +344,7 @@ export function transcriptReducer(t: Transcript, action: TranscriptAction): Tran
         thinking: false,
         todos: action.todos ?? [],
         context: action.context ?? null,
+        compaction: null,
         trimNoted: false,
       };
     }
@@ -570,6 +578,29 @@ function applyAgentEvent(t0: Transcript, ev: AgentEvent, at: number | undefined,
     }
     case 'context_usage':
       return contextUsage(t, ev);
+    case 'compaction':
+      switch (ev.phase) {
+        case 'running':
+          return { ...t, compaction: 'running' };
+        case 'waiting':
+          return { ...t, compaction: 'waiting' };
+        case 'done':
+          // The summary replaced the older prefix: the context meter's old usage no longer applies.
+          return add({ ...t, compaction: null, context: null }, (id) => ({
+            id,
+            kind: 'notice',
+            text: 'Older context was compacted into a summary.',
+            muted: true,
+          }));
+        case 'failed':
+          return add({ ...t, compaction: 'failed' }, (id) => ({
+            id,
+            kind: 'compaction_failed',
+            message: ev.message !== undefined && ev.message.trim() !== '' ? ev.message : 'Automatic compaction failed.',
+          }));
+        default:
+          return t;
+      }
     // The steered message shows where the turn took it. Its queue row is App's to remove (see messageQueue.ts).
     case 'steer_injected':
       return transcriptReducer(t, { type: 'user_steered', text: ev.text, attachments: ev.attachments });
@@ -693,19 +724,30 @@ export function isBusy(t: Transcript): boolean {
 const ACTIVITY_NAME_MAX = 40;
 
 /**
- * What the agent is doing, for the line at the bottom of the transcript while it is busy. A pending approval wins, then the
- * running tool, then the model's thinking, else plain working.
+ * What the agent is doing, for the line at the bottom of the transcript while it is busy or compacting. A compaction
+ * that blocked a step wins, then a pending approval, a running tool, the model's thinking, else plain working. While a
+ * background compaction runs alongside a turn, the base label is suffixed with " · Compacting chat...".
  */
-export function activityLabel(t: Pick<Transcript, 'items' | 'thinking'>): string {
+export function activityLabel(t: Pick<Transcript, 'items' | 'thinking' | 'inFlight' | 'compaction'>): string {
+  if (t.compaction === 'waiting') {
+    return 'Compacting chat...';
+  }
+  let base: string;
   if (t.items.some((i) => i.kind === 'approval' && i.state === 'pending')) {
-    return 'Waiting for your approval';
+    base = 'Waiting for your approval';
+  } else {
+    const running = t.items.find((i) => i.kind === 'tool' && i.status === 'running');
+    if (running && running.kind === 'tool') {
+      const name = running.name.length > ACTIVITY_NAME_MAX ? `${running.name.slice(0, ACTIVITY_NAME_MAX - 1)}…` : running.name;
+      base = `Running ${name}`;
+    } else {
+      base = t.thinking ? 'Thinking' : 'Working';
+    }
   }
-  const running = t.items.find((i) => i.kind === 'tool' && i.status === 'running');
-  if (running && running.kind === 'tool') {
-    const name = running.name.length > ACTIVITY_NAME_MAX ? `${running.name.slice(0, ACTIVITY_NAME_MAX - 1)}…` : running.name;
-    return `Running ${name}`;
+  if (t.compaction === 'running') {
+    return t.inFlight === 0 ? 'Compacting chat...' : `${base} · Compacting chat...`;
   }
-  return t.thinking ? 'Thinking' : 'Working';
+  return base;
 }
 
 /**

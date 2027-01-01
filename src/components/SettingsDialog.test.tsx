@@ -37,7 +37,7 @@ const SETTINGS: Settings = {
   global_context_limit: 8000,
   approval: { mode: 'manual', allow: [], deny: [], nested: 'ask' },
   integration: { agent_requests: 'ask' },
-  agent: { on_denied: 'continue' },
+  agent: { on_denied: 'continue', auto_compact: true },
   limits: { max_model_calls: 50, model_calls_unlimited: false, max_poll_calls: 60, max_commands_per_turn: 30, max_wait_minutes: 30 },
   mcp: { servers: [] },
 };
@@ -81,6 +81,9 @@ function props(over: Partial<SettingsBodyProps> = {}): SettingsBodyProps {
     onLimitText: NOOP,
     onLimitCommit: NOOP,
     onLimitClear: NOOP,
+    onAutoCompactChange: NOOP,
+    autoCompactBusy: false,
+    autoCompactError: null,
     onOpenProvider: NOOP,
     onAddProvider: NOOP,
     ...over,
@@ -275,6 +278,22 @@ describe('SettingsBody: global context limit', () => {
   it('a bad entry shows its message as an alert', () => {
     const out = html({ limit: { text: '0', error: 'Enter a whole number of at least 1, or clear the field.', busy: false } });
     expect(out).toContain('Enter a whole number of at least 1, or clear the field.');
+  });
+
+  it('offers automatic compaction under the context limit, checked for the saved default-on setting', () => {
+    const out = html();
+    expect(out).toMatch(/<label class="settings-check"><input type="checkbox" checked=""[^>]*>Compact older context automatically<\/label>/);
+    expect(out).toContain('On by default. When the context nears the model&#x27;s limit, older messages are summarised in the background');
+  });
+
+  it('shows the saved off value, and disables the checkbox while busy or locked', () => {
+    const off = view({ settings: { ...SETTINGS, agent: { ...SETTINGS.agent, auto_compact: false } } });
+    expect(html({ load: { kind: 'ready', view: off } })).toMatch(
+      /<label class="settings-check"><input type="checkbox"[^>]*>Compact older context automatically<\/label>/,
+    );
+    expect(html({ autoCompactBusy: true })).toMatch(/type="checkbox" disabled="" checked=""/);
+    expect(html({ locked: true })).toMatch(/type="checkbox" disabled="" checked=""/);
+    expect(html({ autoCompactError: 'settings.json could not be saved' })).toContain('settings.json could not be saved');
   });
 });
 

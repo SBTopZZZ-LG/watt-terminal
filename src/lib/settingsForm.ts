@@ -8,6 +8,7 @@
 
 import { formatRemovedModels } from './modelRefresh';
 import type {
+  AgentSettings,
   FetchSummary,
   HeaderEntry,
   Model,
@@ -22,6 +23,11 @@ import type {
   Settings,
   VariantSource,
 } from './types';
+
+/** The whole AgentSettings struct `set_agent_settings` takes: changing one field keeps the other. */
+export function agentSettingsInput(agent: AgentSettings, patch: Partial<AgentSettings>): AgentSettings {
+  return { ...agent, ...patch };
+}
 
 /** The largest value the backend stores for a token count or a context limit (Rust u32). */
 const U32_MAX = 4294967295;

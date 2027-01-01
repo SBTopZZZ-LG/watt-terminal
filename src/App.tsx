@@ -41,7 +41,7 @@ import { borderActive, borderLevel } from './lib/agentControl';
 import type { BorderLevel } from './lib/agentControl';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, hasOlder, isBusy, transcriptReducer } from './lib/transcript';
 import type { TranscriptItem } from './lib/transcript';
-import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, placeChat, reduceBackgroundEvent, releaseChat, restoredChats } from './lib/chats';
+import { backgroundAttention, chatBadges, chatCloseRefusal, chatLabel, chatSwitchRefusal, emptyRecord, nextActiveAfterClose, placeChat, reduceBackgroundEvent, releaseChat, restoredChats, restoredCompactionEvent } from './lib/chats';
 import type { ChatRecord } from './lib/chats';
 import { chatBodyShown, loadPanelLayout, panelReducer, panelView, savePanelLayout } from './lib/panelLayout';
 import type { Container, PanelAction } from './lib/panelLayout';
@@ -955,11 +955,20 @@ export default function App() {
     // here; its conversation stays the backend's live one. Errors are ignored: main still starts below.
     void (async () => {
       try {
-        const restored = restoredChats(await api.listChats());
+        const infos = await api.listChats();
+        const restored = restoredChats(infos);
         if (restored.order.length > 0) {
           for (const [id, record] of restored.records) {
             if (!chatRecords.current.has(id)) {
               chatRecords.current.set(id, record);
+            }
+          }
+          // The shown main chat's transcript is live, not taken from its record: seed its compaction phase here too.
+          if (chatIdRef.current === CHAT_ID) {
+            const mainInfo = infos.find((i) => i.id === CHAT_ID);
+            const seed = mainInfo === undefined ? null : restoredCompactionEvent(mainInfo);
+            if (seed !== null) {
+              dispatchTranscript({ type: 'agent_event', event: seed });
             }
           }
           // A chat made while this read was in flight is kept after the restored ones. Its freed slots collapse, as before.
@@ -2157,6 +2166,11 @@ export default function App() {
     );
   };
 
+  /** Retries a failed automatic compaction in this chat. A refusal adds a quiet note and leaves the failure card in place. */
+  const retryCompaction = () => {
+    api.retryCompaction(chatIdRef.current).catch((e) => dispatchTranscript({ type: 'notice', text: errorText(e), muted: true }));
+  };
+
   const pendingApproval = firstPendingApproval(transcript);
   // A question waiting for the user's answer: a focus blocker for the input bar (see inputFocus.ts).
   const questionPending = transcript.items.some((i) => i.kind === 'question' && i.state === 'pending');
@@ -2439,7 +2453,7 @@ export default function App() {
     }
     return el.getBoundingClientRect().width;
   };
-  const activity = agentActivity(transcript.items, transcript.thinking, sideBusy);
+  const activity = agentActivity(transcript.items, transcript.thinking, sideBusy, transcript.compaction, busy);
   // The strip's chats: the shown one's badges come from the live transcript, the others' from their records.
   const shownBadges = chatBadges({ transcript });
   const stripChats = liveIds.map((id) => ({
@@ -2534,6 +2548,8 @@ export default function App() {
               hasOlder={hasOlder(transcript)}
               onLoadOlder={() => dispatchTranscript({ type: 'older_loaded' })}
               approvalPending={pendingApproval !== null}
+              compaction={transcript.compaction}
+              onRetryCompaction={retryCompaction}
               open={panel.open}
               onToggle={() => userPanel({ type: 'toggle' })}
               onApprove={answer}
@@ -2632,14 +2648,17 @@ export default function App() {
           </AgentPanel>
         }
       />
-      {(busy || sideBusy) && pendingApprovalItem === null && !chatBodyShown(panel.open, panelBody) && (
-        <AgentActivityToast
-          dock={panel.dock}
-          text={activity.text}
-          full={activity.full}
-          onOpen={showChat}
-        />
-      )}
+      {(busy || sideBusy || transcript.compaction === 'running' || transcript.compaction === 'waiting') &&
+        pendingApprovalItem === null &&
+        !chatBodyShown(panel.open, panelBody) && (
+          <AgentActivityToast
+            dock={panel.dock}
+            text={activity.text}
+            full={activity.full}
+            title={(transcript.compaction === 'running' || transcript.compaction === 'waiting') && !busy && !sideBusy ? 'Compacting chat' : undefined}
+            onOpen={showChat}
+          />
+        )}
       {pendingApprovalItem !== null && !chatBodyShown(panel.open, panelBody) && (
         <ApprovalToast approval={pendingApprovalItem} dock={panel.dock} onApprove={answer} onOpen={showChat} />
       )}

@@ -98,3 +98,35 @@ describe('agentActivity', () => {
     });
   });
 });
+
+describe('agentActivity: compaction', () => {
+  it('waiting takes the line alone', () => {
+    expect(agentActivity([agent(1, 'reply')], false, false, 'waiting', true)).toEqual({ text: 'Compacting chat…', full: 'Compacting chat…' });
+  });
+
+  it('running alone when no turn or side command runs', () => {
+    expect(agentActivity([agent(1, 'reply')], false, false, 'running', false)).toEqual({ text: 'Compacting chat…', full: 'Compacting chat…' });
+  });
+
+  it('running suffixes the base line when a turn or side command runs', () => {
+    expect(agentActivity([agent(1, 'reply')], false, false, 'running', true)).toEqual({
+      text: 'reply · Compacting chat…',
+      full: 'reply · Compacting chat…',
+    });
+    expect(agentActivity([], true, false, 'running', true)).toEqual({ text: 'Thinking… · Compacting chat…', full: 'Thinking… · Compacting chat…' });
+    expect(agentActivity([], true, true, 'running', false)).toEqual({ text: 'Working… · Compacting chat…', full: 'Working… · Compacting chat…' });
+  });
+
+  it('caps the suffixed line at MAX_ACTIVITY_CHARS and keeps the whole line for the tip', () => {
+    const long = 'x'.repeat(200);
+    const out = agentActivity([agent(1, long)], false, false, 'running', true);
+    expect(out.text).toBe(`${'x'.repeat(MAX_ACTIVITY_CHARS - 1)}…`);
+    expect(out.text.length).toBe(MAX_ACTIVITY_CHARS);
+    expect(out.full).toBe(`${long} · Compacting chat…`);
+  });
+
+  it('failed and null keep the base line', () => {
+    expect(agentActivity([], true, false, 'failed', true)).toEqual({ text: 'Thinking…', full: 'Thinking…' });
+    expect(agentActivityText([], true, false, null, true)).toBe('Thinking…');
+  });
+});

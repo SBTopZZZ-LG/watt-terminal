@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { activityLabel, EMPTY_TRANSCRIPT, transcriptReducer } from '../lib/transcript';
-import type { TranscriptAction } from '../lib/transcript';
+import type { CompactionPhase, TranscriptAction } from '../lib/transcript';
 import { Transcript } from './Transcript';
 
-function render(actions: TranscriptAction[], busy: boolean): string {
+function render(actions: TranscriptAction[], busy: boolean, compaction: CompactionPhase = null, onRetryCompaction?: () => void): string {
   const t = actions.reduce(transcriptReducer, EMPTY_TRANSCRIPT);
   return renderToStaticMarkup(
     <Transcript
       items={t.items}
       busy={busy}
       thinking={t.thinking}
+      compaction={compaction}
+      onRetryCompaction={onRetryCompaction}
       open
       onToggle={() => {}}
       onApprove={() => {}}
@@ -41,5 +43,22 @@ describe('Transcript: reasoning and the activity line', () => {
   it('the old header thinking marker is gone', () => {
     expect(render([thinking(true)], true)).not.toContain('thinking...');
     expect(activityLabel(EMPTY_TRANSCRIPT)).toBe('Working');
+  });
+
+  it('shows the loader row while compaction runs or waits with no turn in flight', () => {
+    expect(render([], false, 'running')).toMatch(/class="agent-activity-row" role="status"/);
+    expect(render([], false, 'running')).toContain('<span>Compacting chat...</span>');
+    expect(render([], false, 'waiting')).toContain('<span>Compacting chat...</span>');
+    expect(render([thinking(true)], true, 'running')).toContain('<span>Thinking · Compacting chat...</span>');
+    expect(render([], false, 'failed')).not.toContain('agent-activity-row');
+  });
+
+  it('renders the failure message and the Retry compaction button', () => {
+    const failed: TranscriptAction[] = [{ type: 'agent_event', event: { type: 'compaction', phase: 'failed', message: 'Summarizer timed out.' } }];
+    const out = render(failed, false, 'failed', () => {});
+    expect(out).toContain('notice compaction-failed');
+    expect(out).toContain('Summarizer timed out.');
+    expect(out).toContain('<button type="button" class="approve">Retry compaction</button>');
+    expect(render(failed, false, 'failed')).not.toContain('Retry compaction');
   });
 });
