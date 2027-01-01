@@ -111,10 +111,23 @@ impl Default for Settings {
 }
 
 /// Agent behaviour settings. Generic on purpose: more agent-behaviour settings may join it later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSettings {
     #[serde(default)]
     pub on_denied: OnDenied,
+    /// Summarise older context in the background as the model's limit nears, instead of only pruning it on the wire.
+    #[serde(default = "default_yes")]
+    pub auto_compact: bool,
+}
+
+fn default_yes() -> bool {
+    true
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self { on_denied: OnDenied::default(), auto_compact: default_yes() }
+    }
 }
 
 /// What the agent does when the user denies a tool call. `continue`: the denied call is an error result and the agent carries
@@ -2007,5 +2020,15 @@ mod tests {
         let one = Sampling { seed: Some(7), ..Sampling::default() }.overlay();
         assert_eq!(serde_json::Value::Object(one), serde_json::json!({"seed": 7}));
         assert!(Sampling::default().overlay().is_empty());
+    }
+
+    #[test]
+    fn agent_settings_default_auto_compaction_to_on_and_can_turn_it_off() {
+        assert!(AgentSettings::default().auto_compact);
+        let old: AgentSettings = serde_json::from_str(r#"{"on_denied":"stop"}"#).unwrap();
+        assert_eq!(old.on_denied, OnDenied::Stop);
+        assert!(old.auto_compact, "older settings files keep the default");
+        let off: AgentSettings = serde_json::from_str(r#"{"auto_compact":false}"#).unwrap();
+        assert_eq!(off, AgentSettings { auto_compact: false, ..AgentSettings::default() });
     }
 }

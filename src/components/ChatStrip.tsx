@@ -31,6 +31,9 @@ function stateWords(b: ChatBadges): string[] {
   if (b.busy) {
     words.push('working');
   }
+  if (b.compacting) {
+    words.push('compacting');
+  }
   if (b.approval) {
     words.push('needs approval');
   }
@@ -41,9 +44,9 @@ function stateWords(b: ChatBadges): string[] {
 }
 
 /**
- * The chats, above the agent panel's transcript. Each pill names its chat and shows a dot for a turn running, an approval
- * waiting, or a question waiting. The shown one is marked. Arrow keys, Home and End move between them (the WAI-ARIA tabs
- * pattern, as TabStrip does). The × closes a chat; it is marked disabled while the chat runs.
+ * The chats, above the agent panel's transcript. Each pill names its chat and shows a dot for a turn running, a compaction
+ * running, an approval waiting, or a question waiting. The shown one is marked. Arrow keys, Home and End move between them
+ * (the WAI-ARIA tabs pattern, as TabStrip does). The × closes a chat; it is marked disabled while the chat runs.
  */
 export function ChatStrip({ chats, activeId, onSelect, onClose }: ChatStripProps) {
   const ids = chats.map((c) => c.id);
@@ -109,6 +112,7 @@ export function ChatStrip({ chats, activeId, onSelect, onClose }: ChatStripProps
               onKeyDown={(e) => onKeyDown(e, c.id)}
             >
               {c.badges.busy && <span className="chat-tab-dot is-busy" aria-hidden="true" />}
+              {c.badges.compacting && <span className="chat-tab-dot is-compacting" aria-hidden="true" />}
               {c.badges.approval && <span className="chat-tab-dot is-approval" aria-hidden="true" />}
               {c.badges.question && <span className="chat-tab-dot is-question" aria-hidden="true" />}
               <span className="chat-tab-label">{c.label}</span>

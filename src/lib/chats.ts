@@ -10,8 +10,7 @@ import { isSessionEvent } from './tabState';
 import { neighbourAfterClose } from './tabStrip';
 import { EMPTY_TRANSCRIPT, firstPendingApproval, isBusy, transcriptReducer } from './transcript';
 import type { Transcript } from './transcript';
-import type { WireEvent } from './types';
-import type { ChatInfo } from './types';
+import type { AgentEvent, ChatInfo, WireEvent } from './types';
 
 /**
  * What one chat keeps while another one is shown: its transcript, its conversation, its queued messages, a question or an
@@ -78,31 +77,41 @@ export function reduceBackgroundEvent(record: ChatRecord, ev: WireEvent, at: num
   }
 }
 
-/** What the strip shows for a chat: busy (a turn runs), approval (a tool waits for the user), question (the agent asks). */
+/** What the strip shows for a chat: busy (a turn runs), compacting, approval and question. */
 export interface ChatBadges {
   busy: boolean;
+  compacting: boolean;
   approval: boolean;
   question: boolean;
 }
 
-/** A background chat waiting for the user, for the attention toast: an approval first, else a question. */
+/** A background chat needing attention, for the attention toast. */
 export interface BackgroundAttention {
   chatId: string;
   label: string;
-  kind: 'approval' | 'question';
+  kind: 'approval' | 'question' | 'compaction_failed' | 'compaction';
 }
 
+/** The order in which attention kinds win, across every hidden chat: approval > question > failed compaction > compaction. */
+const ATTENTION_RANK: Record<BackgroundAttention['kind'], number> = {
+  approval: 0,
+  question: 1,
+  compaction_failed: 2,
+  compaction: 3,
+};
+
 /**
- * The background chat the toast names: the first non-shown chat in `slots` with an approval badge, else the first with
- * a question badge. Null slots (a closed chat's freed number) are skipped. Null when no background chat waits. The
- * shown chat's own cards have their toasts already, so it is never named.
+ * The background chat the toast names: the first non-shown chat in `slots` by attention priority — approval, then
+ * question, then a failed compaction, then a running/waiting compaction; ties go to the earliest slot. Null slots (a
+ * closed chat's freed number) are skipped. Null when no background chat needs attention. The shown chat's own cards
+ * have their toasts already, so it is never named.
  */
 export function backgroundAttention(
   slots: readonly (string | null)[],
   records: ReadonlyMap<string, ChatRecord>,
   shown: string,
 ): BackgroundAttention | null {
-  let question: BackgroundAttention | null = null;
+  let best: BackgroundAttention | null = null;
   for (const id of slots) {
     if (id === null || id === shown) {
       continue;
@@ -112,20 +121,28 @@ export function backgroundAttention(
       continue;
     }
     const badges = chatBadges(record);
+    let kind: BackgroundAttention['kind'] | null = null;
     if (badges.approval) {
-      return { chatId: id, label: chatLabel(slots, id), kind: 'approval' };
+      kind = 'approval';
+    } else if (badges.question) {
+      kind = 'question';
+    } else if (record.transcript.compaction === 'failed') {
+      kind = 'compaction_failed';
+    } else if (badges.compacting) {
+      kind = 'compaction';
     }
-    if (question === null && badges.question) {
-      question = { chatId: id, label: chatLabel(slots, id), kind: 'question' };
+    if (kind !== null && (best === null || ATTENTION_RANK[kind] < ATTENTION_RANK[best.kind])) {
+      best = { chatId: id, label: chatLabel(slots, id), kind };
     }
   }
-  return question;
+  return best;
 }
 
 /** The badges of a chat, from its transcript. The same reads as the App's busy, approval and question flags. */
 export function chatBadges(record: Pick<ChatRecord, 'transcript'>): ChatBadges {
   return {
     busy: isBusy(record.transcript),
+    compacting: record.transcript.compaction === 'running' || record.transcript.compaction === 'waiting',
     approval: firstPendingApproval(record.transcript) !== null,
     question: record.transcript.items.some((i) => i.kind === 'question' && i.state === 'pending'),
   };
@@ -212,8 +229,25 @@ export function chatCloseRefusal(label: string, s: { count: number; busy: boolea
   return null;
 }
 
-/** One chat a reloaded page re-adopts: its id and the backend's live conversation id. */
-export type RestoredChat = Pick<ChatInfo, 'id' | 'conversation_id'>;
+/** One chat a reloaded page re-adopts: its id, the backend's live conversation id, and any active compaction. */
+export type RestoredChat = Pick<ChatInfo, 'id' | 'conversation_id' | 'compaction'>;
+
+/** The synthetic compaction event that seeds a restored chat's transcript from `list_chats`, or null when idle. */
+export function restoredCompactionEvent(info: Pick<RestoredChat, 'compaction'>): Extract<AgentEvent, { type: 'compaction' }> | null {
+  const c = info.compaction;
+  if (c === undefined || c === null) {
+    return null;
+  }
+  return c.phase === 'running'
+    ? { type: 'compaction', phase: 'running' }
+    : { type: 'compaction', phase: 'failed', message: c.message };
+}
+
+/** A restored chat's transcript seeded with its compaction phase (running, or failed with its message and retry item). */
+export function restoredCompactionTranscript(info: Pick<RestoredChat, 'compaction'>): Transcript {
+  const event = restoredCompactionEvent(info);
+  return event === null ? EMPTY_TRANSCRIPT : transcriptReducer(EMPTY_TRANSCRIPT, { type: 'agent_event', event });
+}
 
 /**
  * The order a reloaded page shows the backend's chats in: main first when live, then cN by their number (creation
@@ -242,7 +276,7 @@ export function restoredChats(infos: readonly RestoredChat[]): { order: string[]
   const order = restoredChatOrder(infos.map((i) => i.id));
   const records = new Map<string, ChatRecord>();
   for (const info of infos) {
-    records.set(info.id, { ...emptyRecord(), conversationId: info.conversation_id });
+    records.set(info.id, { ...emptyRecord(), conversationId: info.conversation_id, transcript: restoredCompactionTranscript(info) });
   }
   return { order, records };
 }

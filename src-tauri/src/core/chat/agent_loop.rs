@@ -31,6 +31,7 @@ use crate::core::env::env_setting;
 use crate::core::external_tools::{ExternalApproval, ExternalToolHost};
 use crate::core::foreground::{Foreground, ForegroundKind};
 use crate::core::chat::attachments::{Attachment, Resolver, transcript_view, user_content};
+use crate::core::chat::compaction::{self, Compaction, Phase, Spawner, Waited};
 use crate::core::chat::context::{self, Calibrator, ContextUsage};
 use crate::core::chat::history::{History, REASONING_KEY, REPLAY_KEY, STEER_SKIPPED};
 use crate::core::chat::instructions;
@@ -38,6 +39,7 @@ use crate::core::chat::project::project;
 use crate::core::chat::prompt;
 use crate::core::chat::questions;
 use crate::core::chat::redact::Redactor;
+use crate::core::chat::side;
 use crate::core::chat::todo::{self, Todo, TodoList};
 use crate::core::chat::trim::{self, TrimPlan};
 use crate::core::fs_tools;
@@ -322,6 +324,8 @@ pub struct Conversation {
     /// The host tools the last accepted reply was offered (see `LlmAgent::with_offered_tools`). Reset by `reset`, `restore`
     /// and `adopt`, like the calibration: a loaded or new conversation starts with none, so it gets no note.
     offered_tools: OfferedTools,
+    /// Background compaction state and job, per conversation and shared by its turns (see `core/chat/compaction`).
+    compaction: Arc<Compaction>,
 }
 
 impl Conversation {
@@ -336,6 +340,7 @@ impl Conversation {
             learned_limits: Arc::new(Mutex::new(HashMap::new())),
             last_usage: Arc::new(Mutex::new(None)),
             offered_tools: Arc::new(Mutex::new(None)),
+            compaction: Arc::new(Compaction::new()),
         })
     }
 
@@ -376,6 +381,18 @@ impl Conversation {
         self.offered_tools.clone()
     }
 
+    /// This conversation's background compaction state (see `core/chat/compaction`).
+    pub fn compaction(&self) -> Arc<Compaction> {
+        self.compaction.clone()
+    }
+
+    /// Called after a compaction summary replaces the older history: the estimates belonged to the old content, so the
+    /// calibration and the last usage meter are cleared, while the model facts (learned limits, no-vision) stay.
+    pub fn reset_after_compaction(&self) {
+        *lock_calibration(&self.calibration) = Calibrator::default();
+        *lock_usage(&self.last_usage) = None;
+    }
+
     /// Sets the usage the conversation shows, for a conversation restored from storage (see `restore`).
     pub fn set_last_usage(&self, usage: Option<ContextUsage>) {
         *lock_usage(&self.last_usage) = usage;
@@ -392,6 +409,7 @@ impl Conversation {
         *lock_usage(&self.last_usage) = None;
         *lock_offered(&self.offered_tools) = None;
         *lock_string(&self.id) = id;
+        self.compaction.abort();
         Ok(())
     }
 
@@ -409,6 +427,7 @@ impl Conversation {
         // The last usage belongs to the content it was measured on. The caller sets the saved one (see `set_last_usage`).
         *lock_usage(&self.last_usage) = None;
         *lock_offered(&self.offered_tools) = None;
+        self.compaction.abort();
     }
 
     /// Makes a new conversation the live one: its id, history and todo list replace the current ones. The history and
@@ -423,6 +442,7 @@ impl Conversation {
         *lock_calibration(&self.calibration) = Calibrator::default();
         *lock_usage(&self.last_usage) = None;
         *lock_offered(&self.offered_tools) = None;
+        self.compaction.abort();
     }
 
     /// Another attached session continues this conversation: the id is copied and the history, todo list,
@@ -441,6 +461,7 @@ impl Conversation {
             learned_limits: self.learned_limits.clone(),
             last_usage: self.last_usage.clone(),
             offered_tools: self.offered_tools.clone(),
+            compaction: self.compaction.clone(),
         }
     }
 
@@ -529,6 +550,19 @@ pub struct LlmAgent {
     last_usage: LastUsage,
     /// The host tools the last accepted reply was offered (see `with_offered_tools`).
     offered_tools: OfferedTools,
+    /// Background compaction state of this conversation, when automatic compaction is wired up (see
+    /// `with_auto_compaction`). None keeps the agent's existing trim-only behaviour.
+    compaction: Option<Arc<Compaction>>,
+    /// Per-turn snapshot of `AgentSettings::auto_compact`.
+    auto: bool,
+    /// Starts a summarizer job for one compaction (`job`, `cancel`, snapshot), supplied by lib.rs (or the tests).
+    spawner: Option<Spawner>,
+    /// Whether a compaction was started in this turn: a failure then ends the turn instead of continuing trimmed.
+    triggered_in_turn: Cell<bool>,
+    /// Whether a fit-time compaction was already started in this model call, so one call spawns at most one job.
+    compacted_this_call: Cell<bool>,
+    /// Stored history length at the start of this turn, before the user's message was pushed (fit-time boundary).
+    turn_start: usize,
 }
 
 impl LlmAgent {
@@ -568,6 +602,12 @@ impl LlmAgent {
             learned_limits: Arc::new(Mutex::new(HashMap::new())),
             last_usage: Arc::new(Mutex::new(None)),
             offered_tools: Arc::new(Mutex::new(None)),
+            compaction: None,
+            auto: false,
+            spawner: None,
+            triggered_in_turn: Cell::new(false),
+            compacted_this_call: Cell::new(false),
+            turn_start: 0,
         }
     }
 
@@ -626,6 +666,16 @@ impl LlmAgent {
     /// baseline lasts for this agent only, so the first request of an agent gets no note.
     pub fn with_offered_tools(mut self, offered: OfferedTools) -> Self {
         self.offered_tools = offered;
+        self
+    }
+
+    /// Enables automatic compaction for this turn: `compaction` is the conversation's state machine, `auto` is the
+    /// per-turn snapshot of the setting, and `spawn` starts the summarizer job from lib.rs. Without this, the agent only
+    /// trims the wire copy of a request, as before.
+    pub fn with_auto_compaction(mut self, compaction: Arc<Compaction>, auto: bool, spawn: Spawner) -> Self {
+        self.compaction = Some(compaction);
+        self.auto = auto;
+        self.spawner = Some(spawn);
         self
     }
 
@@ -764,7 +814,7 @@ impl LlmAgent {
             // `respond`), so a retry of this call says the same again. It is not in the system text: it goes into the first
             // tool result of the reply (see `run_calls`), so the system text, which providers cache, stays the same.
             let note = tools_note(lock_offered(&self.offered_tools).as_ref(), &offered);
-            let Some(request) = self.fit_or_say(ctx, &tools, limit, &system, &mut resolver) else {
+            let Some(request) = self.fit_gate(ctx, &tools, limit, &system, &mut resolver) else {
                 return Asked::Ended;
             };
             let sent_images = has_image_part(&request.messages);
@@ -867,8 +917,92 @@ impl LlmAgent {
         }
     }
 
-    /// `fit`, and when the request does not fit at all, its notice is shown and no request is made.
-    fn fit_or_say(
+    /// The compaction handle for this turn, when the setting is on.
+    fn auto_compaction(&self) -> Option<&Arc<Compaction>> {
+        if self.auto { self.compaction.as_ref() } else { None }
+    }
+
+    /// Applies a ready summary at its boundary in place (`History::replace_prefix`), resets the calibration and last
+    /// usage, and emits `Compaction{done}`. True when a summary was applied, so the caller can re-fit its request.
+    fn apply_ready_in_turn(&self, ctx: &AgentCtx<'_>) -> bool {
+        let Some(compaction) = self.auto_compaction() else { return false };
+        let Some(pending) = compaction.take_ready() else { return false };
+        let applied = {
+            let mut history = lock(&self.history);
+            history.replace_prefix(pending.boundary, side::compact_seed(&pending.summary))
+        };
+        if !applied {
+            return false;
+        }
+        *lock_calibration(&self.calibration) = Calibrator::default();
+        *lock_usage(&self.last_usage) = None;
+        ctx.emit(AgentEvent::Compaction { phase: "done", message: None });
+        true
+    }
+
+    /// Starts one compaction job over `snapshot` (the stored history up to `boundary`) and emits `Compaction{running}`.
+    fn start_compaction(&self, ctx: &AgentCtx<'_>, boundary: usize, snapshot: Vec<Value>) -> bool {
+        let (Some(compaction), Some(spawner)) = (self.auto_compaction(), self.spawner.as_ref()) else { return false };
+        let Some((job, cancel)) = compaction.begin(boundary) else { return false };
+        ctx.emit(AgentEvent::Compaction { phase: "running", message: None });
+        self.triggered_in_turn.set(true);
+        spawner(job, cancel, snapshot);
+        true
+    }
+
+    /// After an accepted reply: start a background summary when the prompt is near the model's limit, or this request
+    /// had to be trimmed. Without a known limit, never triggers.
+    fn maybe_trigger_compaction(&self, ctx: &AgentCtx<'_>, used: u32, trimmed: bool) {
+        let Some(compaction) = self.auto_compaction() else { return };
+        let Some(limit) = self.effective_limit() else { return };
+        if compaction.phase() != Phase::Idle || !(compaction::over_threshold(used, Some(limit), self.reserve()) || trimmed) {
+            return;
+        }
+        let snapshot = lock(&self.history).snapshot();
+        if !compaction::eligible(&snapshot) {
+            return;
+        }
+        self.start_compaction(ctx, snapshot.len(), snapshot);
+    }
+
+    /// The history up to this turn's start, when it has enough content to summarise (fit-time boundary).
+    fn eligible_turn_snapshot(&self) -> Option<Vec<Value>> {
+        if self.turn_start == 0 {
+            return None;
+        }
+        let snapshot = {
+            let history = lock(&self.history);
+            if history.len() < self.turn_start {
+                return None;
+            }
+            history.snapshot()
+        };
+        let prefix = &snapshot[..self.turn_start];
+        compaction::eligible(prefix).then(|| prefix.to_vec())
+    }
+
+    /// Blocks on a running compaction instead of pruning this step. Emits `waiting`, then loops when the summary is
+    /// ready (or the job was aborted), and ends the turn on failure or turn cancel. The failure event comes from the
+    /// job's finisher, so no second notice is shown here.
+    fn wait_compaction(&self, ctx: &AgentCtx<'_>) -> bool {
+        let Some(compaction) = self.auto_compaction() else { return true };
+        self.triggered_in_turn.set(true);
+        ctx.emit(AgentEvent::Compaction { phase: "waiting", message: None });
+        match compaction.wait(&self.cancel) {
+            Waited::Ready | Waited::Idle => true,
+            Waited::Failed => false,
+            Waited::Cancelled => {
+                if compaction.phase() == Phase::Running {
+                    ctx.emit(AgentEvent::Compaction { phase: "running", message: None });
+                }
+                false
+            }
+        }
+    }
+
+    /// `fit`, with automatic compaction at the fit gate: apply a ready summary, send an untrimmed request when it
+    /// fits, and when trimming or `TooLarge` would otherwise happen, start or wait for compaction instead.
+    fn fit_gate(
         &self,
         ctx: &AgentCtx<'_>,
         tools: &[Value],
@@ -876,11 +1010,58 @@ impl LlmAgent {
         system: &str,
         resolver: &mut Resolver<'_>,
     ) -> Option<WireRequest> {
-        match self.fit(limit, system, tools, resolver) {
-            Ok(request) => Some(request),
-            Err(too_large) => {
-                ctx.say(self.redactor.redact(&too_large.text()));
-                None
+        loop {
+            if self.apply_ready_in_turn(ctx) {
+                continue;
+            }
+            match self.fit(limit, system, tools, resolver) {
+                Ok(request) if !request.trimmed => return Some(request),
+                Ok(request) => {
+                    let phase = self.auto_compaction().map_or(Phase::Idle, |c| c.phase());
+                    if phase == Phase::Running {
+                        if !self.wait_compaction(ctx) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if phase == Phase::Ready {
+                        continue;
+                    }
+                    if phase == Phase::Idle
+                        && !self.compacted_this_call.get()
+                        && let Some(snapshot) = self.eligible_turn_snapshot()
+                    {
+                        self.compacted_this_call.set(true);
+                        if self.start_compaction(ctx, self.turn_start, snapshot) {
+                            return Some(request);
+                        }
+                    }
+                    return Some(request);
+                }
+                Err(too_large) => {
+                    let phase = self.auto_compaction().map_or(Phase::Idle, |c| c.phase());
+                    if phase == Phase::Ready {
+                        continue;
+                    }
+                    if phase == Phase::Running && !self.wait_compaction(ctx) {
+                        return None;
+                    }
+                    if phase == Phase::Running {
+                        continue;
+                    }
+                    if phase == Phase::Idle
+                        && !self.compacted_this_call.get()
+                        && let Some(snapshot) = self.eligible_turn_snapshot()
+                    {
+                        self.compacted_this_call.set(true);
+                        if self.start_compaction(ctx, self.turn_start, snapshot) && !self.wait_compaction(ctx) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    ctx.say(self.redactor.redact(&too_large.text()));
+                    return None;
+                }
             }
         }
     }
@@ -972,7 +1153,8 @@ impl LlmAgent {
             let cached = reply.usage.and_then(|usage| usage.cached_tokens).map(|cached| cached.min(actual));
             lock_calibration(&self.calibration).observe(breakdown.total(), actual);
             let after = ContextUsage { cached_tokens: cached, ..context::with_actual(&before, actual) };
-            self.emit_usage(ctx, after);
+            self.emit_usage(ctx, after.clone());
+            self.maybe_trigger_compaction(ctx, after.used, trimmed);
         }
         (result, streamed.get())
     }
@@ -1169,6 +1351,10 @@ impl LlmAgent {
 
 impl Agent for LlmAgent {
     fn respond(&mut self, message: &UserMessage, ctx: &AgentCtx<'_>) {
+        // The boundary for a fit-time compaction is the history before this turn's user message.
+        self.turn_start = lock(&self.history).len();
+        self.triggered_in_turn.set(false);
+        self.compacted_this_call.set(false);
         // The document text is redacted here, as it enters the history (see `user_content`).
         let content = user_content(&message.text, &message.attachments, &self.redactor);
         lock(&self.history).push_user_content(content);
@@ -1184,6 +1370,12 @@ impl Agent for LlmAgent {
         let mut redos = 0;
         loop {
             if self.cancel.is_cancelled() {
+                return;
+            }
+            if self.apply_ready_in_turn(ctx) {
+                continue;
+            }
+            if self.triggered_in_turn.get() && self.auto_compaction().is_some_and(|c| c.phase() == Phase::Failed) {
                 return;
             }
             // The open commands when this request starts. One that is no longer open when the reply is acted on finished

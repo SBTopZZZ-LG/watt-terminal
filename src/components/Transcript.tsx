@@ -5,7 +5,7 @@ import { copyText } from '../lib/clipboard';
 import { isAtBottom, shouldFollowAfterSend } from '../lib/stickScroll';
 import { keptTop, needsFill, wantsOlder } from '../lib/transcriptPaging';
 import { activityLabel, approvalTitle } from '../lib/transcript';
-import type { TranscriptItem, UserAttachment } from '../lib/transcript';
+import type { CompactionPhase, TranscriptItem, UserAttachment } from '../lib/transcript';
 import type { QuestionAnswerInput, ThinkingMode, TodoItem } from '../lib/types';
 import { statusWord, todoRows } from '../lib/todoView';
 import { draftsFromAnswers, enterIntent, firstUnsettled, isComplete, newDrafts, payload, pickOption, setOther, settled, summary, toggleSkip } from '../lib/questions';
@@ -39,6 +39,10 @@ interface Props {
   thinkingStartedAt?: number;
   /** An approval card waits for an answer. Shows the header's approval badge. */
   approvalPending?: boolean;
+  /** The chat's automatic compaction state. The loader row also shows while compaction runs with no turn in flight. */
+  compaction?: CompactionPhase;
+  /** Retries a failed automatic compaction. Omit to render the failure without its button. */
+  onRetryCompaction?: () => void;
   open: boolean;
   onToggle: () => void;
   onApprove: (callId: string, approve: boolean) => void;
@@ -79,6 +83,8 @@ export function Transcript({
   thinking,
   thinkingStartedAt,
   approvalPending = false,
+  compaction = null,
+  onRetryCompaction,
   open,
   onToggle,
   onApprove,
@@ -335,12 +341,12 @@ export function Transcript({
               )}
             </div>
           )}
-          <ThinkingModeContext.Provider value={thinkingMode}>{renderEntries(entries, onApprove, onAnswerQuestions)}</ThinkingModeContext.Provider>
-          {/* Last in the body, so the follow-scroll keeps it in view. Only while a turn is in flight. */}
-          {busy && (
+          <ThinkingModeContext.Provider value={thinkingMode}>{renderEntries(entries, onApprove, onAnswerQuestions, onRetryCompaction)}</ThinkingModeContext.Provider>
+          {/* Last in the body, so the follow-scroll keeps it in view. Also while a background compaction runs with no turn. */}
+          {(busy || compaction === 'running' || compaction === 'waiting') && (
             <div className={`agent-activity-row${activityTone ? ' has-tone' : ''}`} style={activityTone} role="status">
               <BrailleSpinner />
-              <span>{activityLabel({ items, thinking })}</span>
+              <span>{activityLabel({ items, thinking, inFlight: busy ? 1 : 0, compaction })}</span>
             </div>
           )}
         </div>
@@ -366,7 +372,7 @@ export function JumpToLatest({ busy, onClick }: { busy: boolean; onClick: (e: Mo
 
 /** A run of tool calls, collapsed to one line. A manual disclosure, not a native details element (see ToolRow for why),
  * keyed by its first item, so it stays open as it grows. */
-function ToolGroup({ items, onApprove, onAnswerQuestions }: { items: GroupItem[]; onApprove: Props['onApprove']; onAnswerQuestions: Props['onAnswerQuestions'] }) {
+function ToolGroup({ items, onApprove, onAnswerQuestions, onRetryCompaction }: { items: GroupItem[]; onApprove: Props['onApprove']; onAnswerQuestions: Props['onAnswerQuestions']; onRetryCompaction: Props['onRetryCompaction'] }) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   return (
@@ -376,7 +382,7 @@ function ToolGroup({ items, onApprove, onAnswerQuestions }: { items: GroupItem[]
       </button>
       <div className="tool-group-items" id={bodyId} hidden={!open} inert={!open}>
         {items.map((item) => (
-          <Entry key={item.id} item={item} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} />
+          <Entry key={item.id} item={item} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} onRetryCompaction={onRetryCompaction} />
         ))}
       </div>
     </div>
@@ -384,15 +390,15 @@ function ToolGroup({ items, onApprove, onAnswerQuestions }: { items: GroupItem[]
 }
 
 /** The transcript's entries as elements. Used for the body and, inside an interactive group, for the group's contents. */
-function renderEntries(entries: TranscriptEntry[], onApprove: Props['onApprove'], onAnswerQuestions: Props['onAnswerQuestions']) {
+function renderEntries(entries: TranscriptEntry[], onApprove: Props['onApprove'], onAnswerQuestions: Props['onAnswerQuestions'], onRetryCompaction: Props['onRetryCompaction']) {
   return entries.map((entry) => {
     switch (entry.kind) {
       case 'item':
-        return <Entry key={entry.item.id} item={entry.item} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} />;
+        return <Entry key={entry.item.id} item={entry.item} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} onRetryCompaction={onRetryCompaction} />;
       case 'tools':
-        return <ToolGroup key={entry.key} items={entry.items} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} />;
+        return <ToolGroup key={entry.key} items={entry.items} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} onRetryCompaction={onRetryCompaction} />;
       case 'interactive':
-        return <InteractiveGroupView key={entry.key} group={entry.group} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} />;
+        return <InteractiveGroupView key={entry.key} group={entry.group} onApprove={onApprove} onAnswerQuestions={onAnswerQuestions} onRetryCompaction={onRetryCompaction} />;
     }
   });
 }
@@ -401,7 +407,7 @@ function renderEntries(entries: TranscriptEntry[], onApprove: Props['onApprove']
  * A command the agent started and left running, and what the agent did for it. The wrapper has an accent rail while the
  * command runs; once it ends the rail goes and the header says how it ended. The header ticks once a second while running.
  */
-function InteractiveGroupView({ group, onApprove, onAnswerQuestions }: { group: InteractiveGroup; onApprove: Props['onApprove']; onAnswerQuestions: Props['onAnswerQuestions'] }) {
+function InteractiveGroupView({ group, onApprove, onAnswerQuestions, onRetryCompaction }: { group: InteractiveGroup; onApprove: Props['onApprove']; onAnswerQuestions: Props['onAnswerQuestions']; onRetryCompaction: Props['onRetryCompaction'] }) {
   const running = group.ended === null;
   const now = useNow(running);
   const header = interactiveHeader(group, now);
@@ -423,7 +429,7 @@ function InteractiveGroupView({ group, onApprove, onAnswerQuestions }: { group: 
           </span>
         )}
       </div>
-      <div className="interactive-items">{renderEntries(group.entries, onApprove, onAnswerQuestions)}</div>
+      <div className="interactive-items">{renderEntries(group.entries, onApprove, onAnswerQuestions, onRetryCompaction)}</div>
     </section>
   );
 }
@@ -518,7 +524,7 @@ function TodoSetLine({ items }: { items: TodoItem[] }) {
   );
 }
 
-function Entry({ item, onApprove, onAnswerQuestions }: { item: TranscriptItem; onApprove: Props['onApprove']; onAnswerQuestions: Props['onAnswerQuestions'] }) {
+function Entry({ item, onApprove, onAnswerQuestions, onRetryCompaction }: { item: TranscriptItem; onApprove: Props['onApprove']; onAnswerQuestions: Props['onAnswerQuestions']; onRetryCompaction: Props['onRetryCompaction'] }) {
   switch (item.kind) {
     case 'user':
       return (
@@ -537,6 +543,19 @@ function Entry({ item, onApprove, onAnswerQuestions }: { item: TranscriptItem; o
       );
     case 'notice':
       return <div className={item.muted ? 'notice notice-muted' : 'notice'}>{item.text}</div>;
+    case 'compaction_failed':
+      return (
+        <div className="notice compaction-failed" role="alert">
+          <div>{item.message}</div>
+          {onRetryCompaction !== undefined && (
+            <div className="approval-actions">
+              <button type="button" className="approve" onClick={onRetryCompaction}>
+                Retry compaction
+              </button>
+            </div>
+          )}
+        </div>
+      );
     case 'thinking':
       return <ThinkingBlock item={item} />;
     case 'todo_set':

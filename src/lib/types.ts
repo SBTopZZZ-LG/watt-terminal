@@ -157,6 +157,11 @@ export type AgentEvent =
   | { type: 'question_request'; call_id: string; questions: QuestionSpec[] }
   /** The context usage of a model request: sent before the request, and again with the provider's count once a reply reports it. */
   | ({ type: 'context_usage' } & ContextUsage)
+  /**
+   * Automatic context compaction of the chat's older history. `running`: a summary job started; `waiting`: a step blocked
+   * on it rather than pruning; `done`: its summary replaced the older prefix; `failed`: `message` explains why.
+   */
+  | { type: 'compaction'; phase: 'running' | 'waiting' | 'done' | 'failed'; message?: string }
   /** A quiet note for the transcript (the project instructions in use). Shown muted, never stored in history. */
   | { type: 'notice'; text: string }
   /** The model call on screen was discarded: a command finished before its reply was acted on. The call is made again. */
@@ -219,6 +224,8 @@ export interface ChatInfo {
   conversation_id: string;
   busy: boolean;
   tabs: string[];
+  /** A compaction running or failed and needing attention, per chat. Omitted or null when idle. */
+  compaction?: { phase: 'running' | 'failed'; message?: string } | null;
 }
 
 export interface SessionStats {
@@ -524,6 +531,8 @@ export type OnDenied = 'continue' | 'stop';
 /** Agent behaviour settings (core/settings AgentSettings). Saved by their own command. */
 export interface AgentSettings {
   on_denied: OnDenied;
+  /** Summarise older context in the background as the model's limit nears, instead of only pruning it on the wire. */
+  auto_compact: boolean;
 }
 
 /**

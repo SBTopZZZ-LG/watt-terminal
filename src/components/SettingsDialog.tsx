@@ -6,6 +6,7 @@ import type { ApprovalDraft } from '../lib/approvalForm';
 import { defaultDraft, draftFromLimits, isLimitsDirty, limitsInput } from '../lib/limitsForm';
 import type { LimitsDraft } from '../lib/limitsForm';
 import {
+  agentSettingsInput,
   buildSaveInput,
   carriedDefault,
   chatHost,
@@ -279,6 +280,10 @@ export interface SettingsBodyProps {
   onLimitText(text: string): void;
   onLimitCommit(): void;
   onLimitClear(): void;
+  /** The automatic-compaction checkbox saved on change. */
+  onAutoCompactChange(value: boolean): void;
+  autoCompactBusy: boolean;
+  autoCompactError: string | null;
   onOpenProvider(id: string): void;
   /** Opens the provider picker (the presets and a blank provider) in a sheet. */
   onAddProvider(): void;
@@ -420,6 +425,25 @@ export function SettingsBody(p: SettingsBodyProps) {
         {p.limit.error !== null && (
           <p className="settings-error" role="alert">
             {p.limit.error}
+          </p>
+        )}
+        <label className="settings-check">
+          <input
+            type="checkbox"
+            checked={settings.agent.auto_compact}
+            disabled={off || p.autoCompactBusy}
+            onChange={(e) => p.onAutoCompactChange(e.target.checked)}
+          />
+          Compact older context automatically
+        </label>
+        <p className="settings-hint">
+          On by default. When the context nears the model's limit, older messages are summarised in the background and the chat carries on
+          with the summary. Off: older context is only left out of requests to make room.
+        </p>
+        {p.autoCompactBusy && <span className="settings-hint">Saving...</span>}
+        {p.autoCompactError !== null && (
+          <p className="settings-error" role="alert">
+            {p.autoCompactError}
           </p>
         )}
       </section>
@@ -582,6 +606,8 @@ export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, o
   const [integrationSave, setIntegrationSave] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
   // The "when I deny a call" setting is saved on each change too, so it has its own busy and error state.
   const [deniedSave, setDeniedSave] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
+  // The automatic compaction checkbox is saved on each change, with the same busy and error pattern.
+  const [autoCompactSave, setAutoCompactSave] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
   // undefined while the built-in list loads; null when it could not be read.
   const [builtinDeny, setBuiltinDeny] = useState<string[] | null | undefined>(undefined);
   // The active tab. The dialog opens on the first one, and a closed dialog forgets it.
@@ -711,7 +737,8 @@ export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, o
     limit.busy ||
     recovery.busy !== null ||
     integrationSave.busy ||
-    deniedSave.busy;
+    deniedSave.busy ||
+    autoCompactSave.busy;
   useEffect(() => {
     if (reloadToken === undefined || reloadToken === reloadHandled.current || load.kind !== 'ready' || fetchBusy) {
       return;
@@ -1116,18 +1143,36 @@ export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, o
     );
   };
 
-  /** Saves what a denied call does as soon as it changes. A refused save shows its message; the choice shows the saved value. */
+  /**
+   * Saves what a denied call does as soon as it changes. `set_agent_settings` takes the whole struct, so both fields are
+   * sent. A refused save shows its message; the choice shows the saved value.
+   */
   const setOnDenied = (value: OnDenied) => {
     if (view === null || deniedSave.busy) {
       return;
     }
     setDeniedSave({ busy: true, error: null });
-    api.setAgentSettings({ on_denied: value }).then(
+    api.setAgentSettings(agentSettingsInput(view.settings.agent, { on_denied: value })).then(
       (v) => {
         applyView(v);
         setDeniedSave({ busy: false, error: null });
       },
       (e: unknown) => setDeniedSave({ busy: false, error: errorText(e) }),
+    );
+  };
+
+  /** Saves automatic compaction as soon as it changes, sending both agent settings. */
+  const setAutoCompact = (value: boolean) => {
+    if (view === null || autoCompactSave.busy) {
+      return;
+    }
+    setAutoCompactSave({ busy: true, error: null });
+    api.setAgentSettings(agentSettingsInput(view.settings.agent, { auto_compact: value })).then(
+      (v) => {
+        applyView(v);
+        setAutoCompactSave({ busy: false, error: null });
+      },
+      (e: unknown) => setAutoCompactSave({ busy: false, error: errorText(e) }),
     );
   };
 
@@ -1248,6 +1293,9 @@ export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, o
         setLimit((l) => ({ ...l, text: '' }));
         commitLimit('');
       }}
+      onAutoCompactChange={setAutoCompact}
+      autoCompactBusy={autoCompactSave.busy}
+      autoCompactError={autoCompactSave.error}
       onOpenProvider={openProvider}
       onAddProvider={openPicker}
     />

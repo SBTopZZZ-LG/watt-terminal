@@ -1340,6 +1340,12 @@ a {
   animation: agent-control-pulse 2s ease-in-out infinite;
 }
 
+/* A background compaction: pulses in the accent colour, distinct from the steady question dot. */
+.chat-tab-dot.is-compacting {
+  background: var(--accent);
+  animation: agent-control-pulse 2s ease-in-out infinite;
+}
+
 .chat-tab-dot.is-approval {
   background: var(--warn);
 }
@@ -1349,7 +1355,8 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-tab-dot.is-busy {
+  .chat-tab-dot.is-busy,
+  .chat-tab-dot.is-compacting {
     animation: none;
     opacity: 0.8;
   }
@@ -1879,6 +1886,12 @@ a {
 /* A quiet note in the transcript, such as the trim note: the muted colour, not the warning one. */
 .notice.notice-muted {
   color: var(--muted);
+}
+
+/* A failed automatic compaction: the warning notice with a retry button (the approval actions' button style). */
+.notice.compaction-failed {
+  border-left: 2px solid var(--warn);
+  padding-left: 8px;
 }
 
 /* The todo list the agent set, in the chat (TodoSetLine): the rows are the todo panel's, without the list's own layout. */
@@ -6025,9 +6038,10 @@ a {
 }
 
 /*
- * Background-chat attention: a fixed button shown while a chat that is not shown waits for the user. Same dock
+ * Background-chat attention: a fixed button shown while a chat that is not shown needs attention. Same dock
  * positions as .agent-activity and .approval-toast but above them (bottom ~78px) and below them in z, so it never
- * covers the shown chat's own toasts. Warn edge for an approval, accent for a question; no animation.
+ * covers the shown chat's own toasts. Warn edge for an approval or a failed compaction, accent for a question or a
+ * running compaction; no animation.
  */
 .background-attention {
   position: fixed;
@@ -6051,8 +6065,13 @@ a {
   border-left: 2px solid var(--warn);
 }
 
-.background-attention.kind-question {
+.background-attention.kind-question,
+.background-attention.kind-compaction {
   border-left: 2px solid var(--accent);
+}
+
+.background-attention.kind-compaction_failed {
+  border-left: 2px solid var(--warn);
 }
 
 .background-attention.dock-right {

@@ -1258,3 +1258,81 @@ describe('transcriptReducer: replace', () => {
     expect(isBusy(transcriptReducer(live, { type: 'replace', transcript: EMPTY_TRANSCRIPT }))).toBe(false);
   });
 });
+
+describe('transcriptReducer: automatic compaction', () => {
+  const compaction = (phase: 'running' | 'waiting' | 'done' | 'failed', message?: string): TranscriptAction => ({
+    type: 'agent_event',
+    event: { type: 'compaction', phase, ...(message !== undefined ? { message } : {}) },
+  });
+  const usage: TranscriptAction = {
+    type: 'agent_event',
+    event: { type: 'context_usage', limit: 8000, used: 7000, reserved_output: 4096, trimmed: false, calibrated: false, categories: [] },
+  };
+
+  it('tracks running and waiting without making the chat busy', () => {
+    const running = run([compaction('running')]);
+    expect(running.compaction).toBe('running');
+    expect(isBusy(running)).toBe(false);
+    expect(run([compaction('running'), compaction('waiting')]).compaction).toBe('waiting');
+  });
+
+  it('done clears compaction and the context meter, and adds a muted notice', () => {
+    const done = run([compaction('running'), usage, compaction('done')]);
+    expect(done.compaction).toBeNull();
+    expect(done.context).toBeNull();
+    expect(done.items).toEqual([{ id: 1, kind: 'notice', text: 'Older context was compacted into a summary.', muted: true }]);
+  });
+
+  it('failed keeps the failure message and adds a retryable item, with a fallback when no message arrives', () => {
+    const failed = run([compaction('running'), compaction('failed', 'Summarizer timed out.')]);
+    expect(failed.compaction).toBe('failed');
+    expect(failed.items).toEqual([{ id: 1, kind: 'compaction_failed', message: 'Summarizer timed out.' }]);
+    expect(run([compaction('failed')]).items).toEqual([{ id: 1, kind: 'compaction_failed', message: 'Automatic compaction failed.' }]);
+    expect(run([compaction('failed', '  ')]).items).toEqual([{ id: 1, kind: 'compaction_failed', message: 'Automatic compaction failed.' }]);
+  });
+
+  it('a new user message clears failed, while the failure item stays in history', () => {
+    const failed = run([compaction('failed', 'Summarizer timed out.')]);
+    const sent = transcriptReducer(failed, { type: 'user_sent', clientId: 1, text: 'continue' });
+    expect(sent.compaction).toBeNull();
+    expect(sent.items.map((i) => i.kind)).toEqual(['compaction_failed', 'user']);
+    const steered = transcriptReducer(failed, { type: 'user_steered', text: 'continue' });
+    expect(steered.compaction).toBeNull();
+  });
+
+  it('turn end and session reset keep compaction; conversation reset and load clear it', () => {
+    const running = run([{ type: 'user_sent', clientId: 1, text: 'go' }, compaction('running')]);
+    expect(transcriptReducer(running, { type: 'agent_event', event: { type: 'done' } }).compaction).toBe('running');
+    expect(transcriptReducer(running, { type: 'session_reset' }).compaction).toBe('running');
+    expect(transcriptReducer(running, { type: 'conversation_reset' }).compaction).toBeNull();
+    expect(transcriptReducer(running, { type: 'conversation_loaded', messages: [] }).compaction).toBeNull();
+  });
+});
+
+describe('activityLabel: compaction', () => {
+  const approval: TranscriptAction = { type: 'agent_event', event: { type: 'approval_request', call_id: 'c1', name: 'run_command', text: 'ls' } };
+  const ev = (phase: 'running' | 'waiting' | 'done' | 'failed', message?: string): TranscriptAction => ({
+    type: 'agent_event',
+    event: { type: 'compaction', phase, ...(message !== undefined ? { message } : {}) },
+  });
+
+  it('waiting wins over approval, running tools, thinking and working', () => {
+    expect(activityLabel(run([ev('waiting')]))).toBe('Compacting chat...');
+    expect(activityLabel(run([thinking(true), toolCall('c0'), approval, ev('waiting')]))).toBe('Compacting chat...');
+  });
+
+  it('running is alone when no turn is in flight, and suffixed to the base label when a turn is in flight', () => {
+    expect(activityLabel(run([ev('running')]))).toBe('Compacting chat...');
+    const base = run([thinking(true), ev('running')]);
+    expect(activityLabel(base)).toBe('Compacting chat...');
+    expect(activityLabel({ ...base, inFlight: 1 })).toBe('Thinking · Compacting chat...');
+    expect(activityLabel({ ...run([toolCall('c1'), ev('running')]), inFlight: 1 })).toBe('Running get_cwd · Compacting chat...');
+    expect(activityLabel({ ...run([thinking(true), toolCall('c1'), approval, ev('running')]), inFlight: 1 })).toBe('Waiting for your approval · Compacting chat...');
+  });
+
+  it('failed and null fall back to the base label', () => {
+    expect(activityLabel(run([ev('failed', 'why')]))).toBe('Working');
+    expect(activityLabel({ ...run([ev('failed', 'why')]), inFlight: 1 })).toBe('Working');
+    expect(activityLabel(EMPTY_TRANSCRIPT)).toBe('Working');
+  });
+});

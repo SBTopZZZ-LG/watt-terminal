@@ -213,6 +213,10 @@ export const api = {
   compactConversation(chatId: string) {
     return invoke<LoadedConversation>('compact_conversation', { chatId });
   },
+  /** Retries a failed automatic compaction on the live conversation, in place (works idle or during a turn). */
+  retryCompaction(chatId: string) {
+    return invoke<void>('retry_compaction', { chatId });
+  },
   /** Copies the live conversation into a new one and switches to it. The old one stays untouched. */
   forkConversation(chatId: string) {
     return invoke<LoadedConversation>('fork_conversation', { chatId });

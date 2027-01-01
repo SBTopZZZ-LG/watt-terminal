@@ -186,6 +186,7 @@ fn settings_lines(out: &mut String, view: &SettingsView, mcp: &McpStatus, redact
             OnDenied::Stop => "stop",
         }
     ));
+    out.push_str(&format!("Automatic compaction: {}\n", on_off(settings.agent.auto_compact)));
     let limits = &settings.limits;
     let calls = if limits.model_calls_unlimited { "unlimited".to_string() } else { limits.max_model_calls.to_string() };
     out.push_str(&format!(

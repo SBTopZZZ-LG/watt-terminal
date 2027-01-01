@@ -247,11 +247,20 @@ describe('api.pickFolder', () => {
 describe('api.setAgentSettings', () => {
   beforeEach(() => invoke.mockClear());
 
-  it('sends the setting as the input of set_agent_settings', () => {
-    void api.setAgentSettings({ on_denied: 'stop' });
-    expect(invoke).toHaveBeenCalledWith('set_agent_settings', { input: { on_denied: 'stop' } });
-    void api.setAgentSettings({ on_denied: 'continue' });
-    expect(invoke).toHaveBeenLastCalledWith('set_agent_settings', { input: { on_denied: 'continue' } });
+  it('sends both agent fields as the input of set_agent_settings', () => {
+    void api.setAgentSettings({ on_denied: 'stop', auto_compact: true });
+    expect(invoke).toHaveBeenCalledWith('set_agent_settings', { input: { on_denied: 'stop', auto_compact: true } });
+    void api.setAgentSettings({ on_denied: 'continue', auto_compact: false });
+    expect(invoke).toHaveBeenLastCalledWith('set_agent_settings', { input: { on_denied: 'continue', auto_compact: false } });
+  });
+});
+
+describe('api.retryCompaction', () => {
+  beforeEach(() => invoke.mockClear());
+
+  it('invokes retry_compaction with chatId', () => {
+    void api.retryCompaction('c2');
+    expect(invoke).toHaveBeenCalledWith('retry_compaction', { chatId: 'c2' });
   });
 });
 

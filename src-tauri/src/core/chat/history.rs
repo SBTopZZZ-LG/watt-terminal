@@ -190,6 +190,19 @@ impl History {
         out
     }
 
+    /// Replaces the messages before `boundary` with one user message carrying `content`, keeping the tail as it is.
+    /// Used by automatic compaction to put a summary in place of the older history without touching what came after.
+    /// Returns false when `boundary` is 0 or past the end, leaving the history unchanged. `echo_reasoning` is kept.
+    pub fn replace_prefix(&mut self, boundary: usize, content: String) -> bool {
+        if boundary == 0 || boundary > self.messages.len() {
+            return false;
+        }
+        let tail = self.messages.split_off(boundary);
+        self.messages = vec![json!({"role": "user", "content": content})];
+        self.messages.extend(tail);
+        true
+    }
+
     /// The number of turns: the stored user messages, less the steers (a steer belongs to the turn it was sent in).
     pub fn turn_count(&self) -> usize {
         self.messages.iter().filter(|m| is_turn_start(m)).count()
@@ -1305,5 +1318,35 @@ mod tests {
             }
             assert_eq!(h.snapshot(), before);
         }
+    }
+
+    #[test]
+    fn replace_prefix_rewrites_only_the_prefix_and_keeps_echo_reasoning() {
+        let mut h = History::new();
+        h.echo_reasoning = true;
+        tool_turn(&mut h, "first", &["c1"]);
+        tool_turn(&mut h, "second", &["c2"]);
+        h.push_user("running");
+        let before = h.snapshot();
+        let boundary = 4;
+        assert!(h.replace_prefix(boundary, "SUMMARY".into()));
+        let snap = h.snapshot();
+        assert_eq!(snap[0], json!({"role": "user", "content": "SUMMARY"}));
+        assert_eq!(&snap[1..], &before[boundary..]);
+        assert!(h.echo_reasoning);
+        assert_wire_paired(&h.messages("sys", &mut Resolver::none()));
+    }
+
+    #[test]
+    fn replace_prefix_refuses_out_of_range_boundaries() {
+        let mut h = History::new();
+        h.push_user("one");
+        h.push_assistant(json!({"role": "assistant", "content": "two"}));
+        let before = h.snapshot();
+        assert!(!h.replace_prefix(0, "SUMMARY".into()));
+        assert!(!h.replace_prefix(3, "SUMMARY".into()));
+        assert_eq!(h.snapshot(), before);
+        assert!(h.replace_prefix(2, "SUMMARY".into()), "the whole prefix may be replaced");
+        assert_eq!(h.snapshot(), vec![json!({"role": "user", "content": "SUMMARY"})]);
     }
 }

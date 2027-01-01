@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  agentSettingsInput,
   buildSaveInput,
   carriedDefault,
   chatHost,
@@ -76,6 +77,15 @@ describe('parsePositiveInt', () => {
     for (const text of ['', '   ', '0', '-1', '1.5', '1e3', 'abc', '12px', '4294967296']) {
       expect(parsePositiveInt(text), text).toBeNull();
     }
+  });
+});
+
+describe('agentSettingsInput', () => {
+  it('sends both agent fields when either one changes', () => {
+    const saved = { on_denied: 'continue' as const, auto_compact: true };
+    expect(agentSettingsInput(saved, { on_denied: 'stop' })).toEqual({ on_denied: 'stop', auto_compact: true });
+    expect(agentSettingsInput(saved, { auto_compact: false })).toEqual({ on_denied: 'continue', auto_compact: false });
+    expect(saved).toEqual({ on_denied: 'continue', auto_compact: true });
   });
 });
 
@@ -590,7 +600,7 @@ describe('modelOptions and modelRefKey', () => {
     global_context_limit: null,
     approval: { mode: 'manual', allow: [], deny: [], nested: 'ask' },
     integration: { agent_requests: 'ask' },
-    agent: { on_denied: 'continue' },
+    agent: { on_denied: 'continue', auto_compact: true },
     limits: { max_model_calls: 50, model_calls_unlimited: false, max_poll_calls: 60, max_commands_per_turn: 30, max_wait_minutes: 30 },
     mcp: { servers: [] },
   };
@@ -657,7 +667,7 @@ describe('effectiveVariants and variantOptions', () => {
       global_context_limit: null,
       approval: { mode: 'manual', allow: [], deny: [], nested: 'ask' },
       integration: { agent_requests: 'ask' },
-      agent: { on_denied: 'continue' },
+      agent: { on_denied: 'continue', auto_compact: true },
       limits: { max_model_calls: 50, model_calls_unlimited: false, max_poll_calls: 60, max_commands_per_turn: 30, max_wait_minutes: 30 },
       mcp: { servers: [] },
     };

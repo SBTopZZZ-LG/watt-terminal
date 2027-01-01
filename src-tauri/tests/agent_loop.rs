@@ -2,9 +2,11 @@
 //! provider is a std TcpListener on 127.0.0.1 that answers each request with the next scripted reply and keeps the raw
 //! request. The tools are a fake, so no shell is involved.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,8 +15,9 @@ use base64::engine::general_purpose::STANDARD;
 use watt_terminal_lib::core::agent::{self, AgentCtx, AgentEvent, ApprovalGate, Steer, SteerItem, SteerMode, TurnRules, UserMessage};
 use watt_terminal_lib::core::chat::agent_loop::{agent_record_note, Conversation, LlmAgent, LlmSettings};
 use watt_terminal_lib::core::chat::attachments::{Attachment, Resolver};
-use watt_terminal_lib::core::chat::context::{self, ContextUsage};
-use watt_terminal_lib::core::chat::trim::{OLD_OUTPUT_NOTE, OMITTED_TURNS_NOTE, TRIM_NOTE};
+use watt_terminal_lib::core::chat::compaction::{self, Phase, Spawner};
+use watt_terminal_lib::core::chat::context::{self, Calibrator, ContextUsage};
+use watt_terminal_lib::core::chat::trim::{self, OLD_OUTPUT_NOTE, OMITTED_TURNS_NOTE, TRIM_NOTE};
 use watt_terminal_lib::core::persist::attachments::{sha256_hex, AttachmentStore};
 use watt_terminal_lib::core::settings::LimitsSettings;
 use watt_terminal_lib::core::skills::{self, Root};
@@ -22,6 +25,7 @@ use watt_terminal_lib::core::chat::history::{History, REASONING_KEY, STEER_SKIPP
 use watt_terminal_lib::core::chat::prompt;
 use watt_terminal_lib::core::chat::questions;
 use watt_terminal_lib::core::chat::redact::Redactor;
+use watt_terminal_lib::core::chat::side::{self, SideCall, SUMMARY_SYSTEM};
 use watt_terminal_lib::core::chat::todo;
 use watt_terminal_lib::core::external_tools::{ExternalApproval, ExternalDisplay, ExternalToolHost, ExternalToolSchema};
 use watt_terminal_lib::core::foreground::{Foreground, ForegroundKind};
@@ -231,6 +235,8 @@ struct FakeTools {
     steer_on_cwd: Option<SteerOnCwd>,
     /// Whether `steer_on_cwd` has fired.
     steered: Mutex<bool>,
+    /// When set, a `get_cwd` call waits for this gate before answering (test-only synchronization).
+    gate: Option<Arc<SummaryGate>>,
     /// The chat's terminal ids (`terminal_ids`). Empty: a single session.
     terminals: Vec<String>,
 }
@@ -336,6 +342,9 @@ impl AgentTools for FakeTools {
         self.reached.lock().unwrap().push(name.to_string());
         match name {
             "get_cwd" => {
+                if let Some(gate) = &self.gate {
+                    gate.wait();
+                }
                 self.steer_now();
                 if let Some(cancel) = &self.cancel_on_cwd {
                     cancel.cancel();
@@ -3823,4 +3832,974 @@ fn a_text_only_reply_does_not_move_the_baseline_so_the_note_rides_on_a_later_too
     assert_eq!(results.len(), 1, "{results:?}");
     assert!(results[0].ends_with(NOTE_B_IN_RESULT), "{results:?}");
     assert_eq!(requests[3].matches("MCP tools changed").count(), 1, "{}", requests[3]);
+}
+
+
+// Automatic compaction (core/chat/compaction) against a concurrent fake provider.
+
+/// A shared list that tests can wait on with a condvar instead of sleeping.
+struct Log<T> {
+    inner: Mutex<Vec<T>>,
+    cv: Condvar,
+}
+
+impl<T> Default for Log<T> {
+    fn default() -> Self {
+        Self { inner: Mutex::new(Vec::new()), cv: Condvar::new() }
+    }
+}
+
+impl<T> Log<T> {
+    fn push(&self, item: T) {
+        let mut items = self.inner.lock().unwrap();
+        items.push(item);
+        self.cv.notify_all();
+    }
+
+    fn take(&self) -> Vec<T> {
+        let mut items = self.inner.lock().unwrap();
+        std::mem::take(&mut *items)
+    }
+
+    fn snapshot(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.inner.lock().unwrap().clone()
+    }
+
+    fn wait_for(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut items = self.inner.lock().unwrap();
+        while items.len() < n {
+            let (next, _) = self.cv.wait_timeout(items, Duration::from_millis(10)).unwrap();
+            items = next;
+            assert!(Instant::now() < deadline, "timed out waiting for {n} items (have {})", items.len());
+        }
+    }
+}
+
+/// A scripted response to the summarizer side call.
+enum SummaryReply {
+    Text(&'static str),
+    Error(&'static str, Value),
+}
+
+/// Releases a held summarizer response on demand, without sleeps in the tests.
+struct SummaryGate {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl SummaryGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new((false, false)), cv: Condvar::new() })
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.cv.notify_all();
+    }
+
+    /// Returns false when stopped before release.
+    fn wait(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        while !state.0 && !state.1 {
+            let (next, _) = self.cv.wait_timeout(state, Duration::from_millis(10)).unwrap();
+            state = next;
+        }
+        !state.1
+    }
+}
+
+/// A fake provider that serves agent turns and summarizer side calls concurrently, routing by body: a side call has
+/// `tools: null`, an agent request has the tool list. `hold_first_summary` blocks the first summary until its gate is
+/// released, so a test can hold the job while the agent reaches the fit gate.
+struct CompactionProvider {
+    url: String,
+    agent_requests: Arc<Log<Value>>,
+    summary_requests: Arc<Log<Value>>,
+    gate: Arc<SummaryGate>,
+    hold: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
+    listener: Option<thread::JoinHandle<()>>,
+    conns: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+}
+
+impl CompactionProvider {
+    fn agent_requests(&self) -> Vec<Value> {
+        self.agent_requests.snapshot()
+    }
+
+    fn summary_requests(&self) -> Vec<Value> {
+        self.summary_requests.snapshot()
+    }
+
+    fn release(&self) {
+        self.hold.store(false, Ordering::SeqCst);
+        self.gate.release();
+    }
+
+    fn hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CompactionProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.wake.1.notify_all();
+        self.gate.stop();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+        let conns: Vec<_> = std::mem::take(&mut *self.conns.lock().unwrap());
+        for conn in conns {
+            let _ = conn.join();
+        }
+    }
+}
+
+fn serve_compaction(
+    agent_scripts: Vec<Script>,
+    summary_replies: Vec<SummaryReply>,
+    hold_first_summary: bool,
+) -> CompactionProvider {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake provider");
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    // Two extra accepted connections tolerate a client that reconnects before sending its request.
+    let total = agent_scripts.len() + summary_replies.len() + 2;
+    let agent_scripts = Arc::new(Mutex::new(VecDeque::from(agent_scripts)));
+    let summary_replies = Arc::new(Mutex::new(VecDeque::from(summary_replies)));
+    let agent_requests = Arc::new(Log::default());
+    let summary_requests = Arc::new(Log::default());
+    let gate = SummaryGate::new();
+    let hold = Arc::new(AtomicBool::new(hold_first_summary));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((Mutex::new(()), Condvar::new()));
+    let conns: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let (scripts, replies, a_log, s_log, job_gate, job_hold, job_stop, job_wake, job_conns) = (
+        agent_scripts.clone(),
+        summary_replies.clone(),
+        agent_requests.clone(),
+        summary_requests.clone(),
+        gate.clone(),
+        hold.clone(),
+        stop.clone(),
+        wake.clone(),
+        conns.clone(),
+    );
+    let server = thread::Builder::new().name("compaction-provider".into()).spawn(move || {
+        let mut handled = 0;
+        while handled < total && !job_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    handled += 1;
+                    sock.set_nonblocking(false).unwrap();
+                    let _ = sock.set_nodelay(true);
+                    let scripts = scripts.clone();
+                    let replies = replies.clone();
+                    let a_log = a_log.clone();
+                    let s_log = s_log.clone();
+                    let gate = job_gate.clone();
+                    let hold = job_hold.clone();
+                    let conn = thread::Builder::new().name("compaction-conn".into()).spawn(move || {
+                        let raw = read_request(&mut sock);
+                        let Some(body) = raw.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<Value>(b).ok()) else {
+                            return;
+                        };
+                        if body["tools"].is_null() {
+                            s_log.push(body);
+                            let reply = replies.lock().unwrap().pop_front();
+                            let Some(reply) = reply else { return };
+                            if hold.load(Ordering::SeqCst) && !gate.wait() {
+                                return;
+                            }
+                            let script = match reply {
+                                SummaryReply::Text(text) => Script::json(text_reply(text)),
+                                SummaryReply::Error(status, body) => Script::error(status, body),
+                            };
+                            write_response(&mut sock, &script);
+                        } else {
+                            a_log.push(body);
+                            let script = scripts.lock().unwrap().pop_front();
+                            let Some(script) = script else { return };
+                            write_response(&mut sock, &script);
+                            if script.stall {
+                                thread::sleep(Duration::from_secs(5));
+                            }
+                        }
+                    });
+                    if let Ok(conn) = conn {
+                        job_conns.lock().unwrap().push(conn);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let guard = job_wake.0.lock().unwrap();
+                    let _ = job_wake.1.wait_timeout(guard, Duration::from_millis(10)).unwrap();
+                }
+                Err(_) => break,
+            }
+        }
+    }).unwrap();
+    CompactionProvider { url, agent_requests, summary_requests, gate, hold, stop, wake, listener: Some(server), conns }
+}
+
+/// A context limit whose trim budget is at least `budget` for `reserve` tokens of output.
+fn limit_for_budget(budget: u32, reserve: u32) -> u32 {
+    u32::try_from((10 * (i64::from(budget) + i64::from(reserve)) + 8) / 9).unwrap()
+}
+
+/// The raw estimate of the first request for `text`, before calibration.
+fn first_estimate(text: &str) -> u32 {
+    let system = prompt::system_prompt();
+    let breakdown = context::breakdown(
+        &system,
+        &prompt::tool_definitions(),
+        &[json!({"role": "system", "content": system}), json!({"role": "user", "content": text})],
+    );
+    breakdown.total()
+}
+
+/// The raw estimate of one wire request (including its system message).
+fn estimate_of(messages: &[Value]) -> u32 {
+    context::breakdown(&prompt::system_prompt(), &prompt::tool_definitions(), messages).total()
+}
+
+/// The exact usage at which `over_threshold` triggers for `limit` and `reserve`.
+fn threshold_usage(limit: u32, reserve: u32) -> u32 {
+    u32::try_from(trim::budget(limit, reserve) * 4 / 5).unwrap()
+}
+
+/// Settings with a known context limit and reserve.
+fn limited_settings(url: &str, limit: u32) -> LlmSettings {
+    LlmSettings { context_limit: Some(limit), max_tokens: Some(100), ..settings(url, false) }
+}
+
+/// Everything a compaction integration test drives: the fake provider, conversation, job threads and event log shared
+/// by the agent loop and the job finishers.
+struct CompactionHarness {
+    provider: CompactionProvider,
+    settings: LlmSettings,
+    conv: Conversation,
+    cancel: Arc<TurnCancel>,
+    auto: bool,
+    jobs: Arc<Log<thread::JoinHandle<()>>>,
+    events: Arc<Log<AgentEvent>>,
+    busy: Arc<AtomicBool>,
+    job_cancels: Arc<Log<Arc<TurnCancel>>>,
+}
+
+impl CompactionHarness {
+    fn new(agent_scripts: Vec<Script>, summary_replies: Vec<SummaryReply>, hold: bool, limit: Option<u32>, auto: bool) -> Self {
+        let provider = serve_compaction(agent_scripts, summary_replies, hold);
+        let settings = match limit {
+            Some(limit) => limited_settings(&provider.url, limit),
+            None => settings(&provider.url, false),
+        };
+        CompactionHarness {
+            provider,
+            settings,
+            conv: Conversation::new().unwrap(),
+            cancel: Arc::new(TurnCancel::new()),
+            auto,
+            jobs: Arc::new(Log::default()),
+            events: Arc::new(Log::default()),
+            busy: Arc::new(AtomicBool::new(false)),
+            job_cancels: Arc::new(Log::default()),
+        }
+    }
+
+    /// A spawner mirroring lib.rs's `spawn_compaction`, so the same state machine and finisher rules are exercised.
+    fn spawner(&self) -> Spawner {
+        let compaction = self.conv.compaction();
+        let history = self.conv.history();
+        let calibration = self.conv.calibration();
+        let last_usage = self.conv.last_usage();
+        let events = self.events.clone();
+        let jobs = self.jobs.clone();
+        let busy = self.busy.clone();
+        let job_cancels = self.job_cancels.clone();
+        let settings = self.settings.clone();
+        let client = http_client().unwrap();
+        let conversation_id = self.conv.id();
+        Arc::new(move |job, cancel, snapshot| {
+            job_cancels.push(cancel.clone());
+            let (compaction, history, calibration, last_usage) =
+                (compaction.clone(), history.clone(), calibration.clone(), last_usage.clone());
+            let (events, busy, settings, client, conversation_id) =
+                (events.clone(), busy.clone(), settings.clone(), client.clone(), conversation_id.clone());
+            let handle = thread::Builder::new().name("test-compaction".into()).spawn(move || {
+                let input = side::summarizer_input(&snapshot, side::budget_chars(settings.context_limit, 1024));
+                let request = format!(
+                    "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
+                );
+                let result = tauri::async_runtime::block_on(
+                    SideCall::new(&client, &settings, &conversation_id, 1024, cancel.clone())
+                        .ask(SUMMARY_SYSTEM, vec![json!({"role": "user", "content": request})], Duration::from_secs(90)),
+                );
+                match result {
+                    Ok(summary) => {
+                        if !compaction.finish_ok(job, summary) || busy.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Some(pending) = compaction.take_ready() else { return };
+                        let applied = {
+                            let mut h = history.lock().unwrap();
+                            h.replace_prefix(pending.boundary, side::compact_seed(&pending.summary))
+                        };
+                        if applied {
+                            *calibration.lock().unwrap() = Calibrator::default();
+                            *last_usage.lock().unwrap() = None;
+                            events.push(AgentEvent::Compaction { phase: "done", message: None });
+                        }
+                    }
+                    Err(reason) => {
+                        let message = format!(
+                            "Automatic compaction failed: {reason}. Send a message to continue with older context trimmed, or retry compaction."
+                        );
+                        if compaction.finish_err(job, message.clone()) {
+                            events.push(AgentEvent::Compaction { phase: "failed", message: Some(message) });
+                        }
+                    }
+                }
+            }).unwrap();
+            jobs.push(handle);
+        })
+    }
+
+    /// Runs one turn, accumulating both agent events and job finisher events in `self.events`.
+    fn turn(&self, tools: &dyn AgentTools, text: &str, hook: impl Fn(&AgentEvent)) -> Vec<AgentEvent> {
+        self.events.take();
+        self.busy.store(true, Ordering::SeqCst);
+        let emit = |ev: AgentEvent| {
+            hook(&ev);
+            self.events.push(ev);
+        };
+        let gate = no_gate();
+        let ctx = AgentCtx::new(tools, &gate, &emit);
+        let mut agent = agent_for(&self.settings, &self.conv, self.cancel.clone())
+            .with_auto_compaction(self.conv.compaction(), self.auto, self.spawner());
+        agent::run_turn(&mut agent, &UserMessage::text(text), &ctx);
+        self.busy.store(false, Ordering::SeqCst);
+        // The agent-thread tail in lib.rs applies a Ready summary once the turn ends.
+        self.apply_ready_tail();
+        self.events.snapshot()
+    }
+
+    fn apply_ready_tail(&self) {
+        let Some(pending) = self.conv.compaction().take_ready() else { return };
+        let applied = {
+            let history = self.conv.history();
+            let mut history = history.lock().unwrap();
+            history.replace_prefix(pending.boundary, side::compact_seed(&pending.summary))
+        };
+        if applied {
+            *self.conv.calibration().lock().unwrap() = Calibrator::default();
+            *self.conv.last_usage().lock().unwrap() = None;
+            self.events.push(AgentEvent::Compaction { phase: "done", message: None });
+        }
+    }
+
+    fn join_jobs(&self) {
+        for handle in self.jobs.take() {
+            handle.join().unwrap();
+        }
+    }
+
+    fn events(&self) -> Vec<AgentEvent> {
+        self.events.snapshot()
+    }
+
+    /// Mirrors `retry_compaction` on the state machine and background job.
+    fn retry(&self) -> Result<(), String> {
+        let snapshot = self.conv.history().lock().unwrap().snapshot();
+        if !compaction::eligible(&snapshot) {
+            return Err("Nothing to compact yet.".into());
+        }
+        let boundary = snapshot.len();
+        let (job, cancel) = self.conv.compaction().begin_retry(boundary)?;
+        self.events.push(AgentEvent::Compaction { phase: "running", message: None });
+        self.spawner()(job, cancel, snapshot);
+        Ok(())
+    }
+}
+
+/// Spawns a watcher that opens `tools_gate` once the running compaction settles to Ready or Failed. Pairing it with a
+/// `FakeTools` gate lets a test hold a tool call until the background job has settled, with no sleeps.
+fn release_when_settled(h: &CompactionHarness, tools_gate: Arc<SummaryGate>) {
+    let compaction = h.conv.compaction();
+    thread::Builder::new().name("settlement-watcher".into()).spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while compaction.phase() == Phase::Running {
+            assert!(Instant::now() < deadline, "the compaction job did not settle");
+            thread::yield_now();
+        }
+        tools_gate.release();
+    }).unwrap();
+}
+
+/// The compaction phases in `events`, in order.
+fn compaction_phases(events: &[AgentEvent]) -> Vec<&'static str> {
+    events.iter().filter_map(|e| match e {
+        AgentEvent::Compaction { phase, .. } => Some(*phase),
+        _ => None,
+    }).collect()
+}
+
+/// The compaction phases in `events`, with their optional messages.
+fn compaction_events(events: &[AgentEvent]) -> Vec<(&'static str, Option<String>)> {
+    events.iter().filter_map(|e| match e {
+        AgentEvent::Compaction { phase, message } => Some((*phase, message.clone())),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn compaction_events_use_the_wire_shape() {
+    assert_eq!(
+        serde_json::to_value(AgentEvent::Compaction { phase: "running", message: None }).unwrap(),
+        json!({"type": "compaction", "phase": "running"})
+    );
+    assert_eq!(
+        serde_json::to_value(AgentEvent::Compaction { phase: "failed", message: Some("boom".into()) }).unwrap(),
+        json!({"type": "compaction", "phase": "failed", "message": "boom"})
+    );
+}
+
+#[test]
+fn threshold_trigger_summarizes_in_background_and_rewrites_prefix_in_place() {
+    let warm = "hello world";
+    let estimate = first_estimate(warm);
+    let limit = limit_for_budget(estimate * 11 / 10, 100);
+    let usage = threshold_usage(limit, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(text_reply("first"), u64::from(usage))),
+            Script::json(text_reply("second")),
+        ],
+        vec![SummaryReply::Text("SUMMARY")],
+        true,
+        Some(limit),
+        true,
+    );
+    h.turn(&FakeTools::default(), warm, |_| {});
+    let events = h.turn(&FakeTools::default(), "please continue", |_| {});
+    h.provider.summary_requests.wait_for(1);
+    assert_eq!(compaction_events(&events), [("running", None)]);
+    assert_eq!(h.provider.summary_requests().len(), 1, "one summarizer call");
+    let summary = &h.provider.summary_requests()[0];
+    assert_eq!(summary["tools"], Value::Null, "a side call carries no tools");
+    assert_eq!(summary["messages"][0]["content"], SUMMARY_SYSTEM);
+    let prompt = summary["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.starts_with("Summarize this conversation for context compaction:"), "{prompt}");
+    assert!(prompt.contains("hello world") && prompt.contains("warmup") && prompt.contains("please continue"), "{prompt}");
+    assert!(!prompt.contains("\"first\""), "the reply being made is not in the summary snapshot");
+    assert_eq!(h.conv.compaction().phase(), Phase::Running);
+    assert_eq!(stored(&h.conv.history()), vec![
+        json!({"role": "user", "content": "hello world"}),
+        json!({"role": "assistant", "content": "warmup"}),
+        json!({"role": "user", "content": "please continue"}),
+        json!({"role": "assistant", "content": "first"}),
+    ], "the history is not rewritten before apply");
+    assert!(*h.conv.calibration().lock().unwrap() != Calibrator::default(), "the reply calibrated the estimates");
+
+    h.provider.release();
+    h.join_jobs();
+    assert_eq!(compaction_events(&h.events()), [("running", None), ("done", None)]);
+    assert_eq!(h.conv.compaction().phase(), Phase::Idle);
+    assert_eq!(stored(&h.conv.history()), vec![
+        json!({"role": "user", "content": side::compact_seed("SUMMARY")}),
+        json!({"role": "assistant", "content": "first"}),
+    ]);
+    assert!(!h.conv.calibration().lock().unwrap().observed(), "calibration was reset");
+    assert!(h.conv.last_usage().lock().unwrap().is_none(), "last usage was cleared");
+
+    let events = h.turn(&FakeTools::default(), "again", |_| {});
+    assert!(!usages(&events)[0].calibrated, "the next request starts uncalibrated");
+    let requests = h.provider.agent_requests();
+    assert_eq!(requests.len(), 3);
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(messages[1], json!({"role": "user", "content": side::compact_seed("SUMMARY")}));
+    assert_eq!(messages[2], json!({"role": "assistant", "content": "first"}));
+    assert_eq!(messages[3], json!({"role": "user", "content": "again"}));
+    assert!(!requests[2].to_string().contains(TRIM_NOTE), "the next request is untrimmed");
+}
+
+#[test]
+fn below_threshold_does_not_start_a_summarizer() {
+    let text = "short chat";
+    let estimate = first_estimate(text);
+    let limit = limit_for_budget(estimate * 2, 100);
+    let h = CompactionHarness::new(
+        vec![Script::json(with_usage(text_reply("fine"), u64::from(estimate)))],
+        vec![SummaryReply::Text("SUMMARY")],
+        false,
+        Some(limit),
+        true,
+    );
+    let events = h.turn(&FakeTools::default(), text, |_| {});
+    h.join_jobs();
+    assert!(compaction_events(&events).is_empty());
+    assert!(h.provider.summary_requests().is_empty());
+    assert_eq!(stored(&h.conv.history()), vec![
+        json!({"role": "user", "content": text}),
+        json!({"role": "assistant", "content": "fine"}),
+    ]);
+}
+
+#[test]
+fn auto_off_trims_the_wire_copy_and_leaves_stored_history_alone() {
+    let text = "h".repeat(400);
+    let estimate = first_estimate(&text);
+    let limit = limit_for_budget(estimate + 10, 100);
+    assert!(estimate >= threshold_usage(limit, 100), "auto on would have triggered on this usage");
+    let h = CompactionHarness::new(
+        vec![Script::json(with_usage(text_reply("first"), u64::from(estimate))), Script::json(text_reply("second"))],
+        vec![SummaryReply::Text("SUMMARY")],
+        false,
+        Some(limit),
+        false,
+    );
+    h.turn(&FakeTools::default(), &text, |_| {});
+    let events = h.turn(&FakeTools::default(), "again", |_| {});
+    h.join_jobs();
+    assert!(compaction_events(&events).is_empty());
+    assert!(h.provider.summary_requests().is_empty());
+    let requests = h.provider.agent_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(usages(&events)[0].trimmed, "the second request was trimmed");
+    assert!(requests[1].to_string().contains(TRIM_NOTE));
+    assert_eq!(stored(&h.conv.history())[0]["content"], text, "trimming is wire-only");
+    assert_eq!(stored(&h.conv.history()).len(), 4);
+}
+
+#[test]
+fn mid_turn_tool_reply_compacts_and_uses_the_seed_at_the_next_step() {
+    let warm = "w".repeat(400);
+    let text = "run a tool";
+    let estimate = first_estimate(text);
+    let limit = limit_for_budget(estimate * 11 / 10, 100);
+    let usage = threshold_usage(limit, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(usage))),
+            Script::json(text_reply("done")),
+        ],
+        vec![SummaryReply::Text("SUMMARY")],
+        true,
+        Some(limit),
+        true,
+    );
+    let tools_gate = SummaryGate::new();
+    let tools = FakeTools { gate: Some(tools_gate.clone()), ..FakeTools::default() };
+    h.turn(&tools, &warm, |_| {});
+    h.turn(&tools, text, |ev| {
+        if matches!(ev, AgentEvent::Compaction { phase: "running", .. }) {
+            h.provider.release();
+            release_when_settled(&h, tools_gate.clone());
+        }
+    });
+    h.join_jobs();
+    assert_eq!(compaction_phases(&h.events()), ["running", "done"]);
+    assert_eq!(h.provider.summary_requests().len(), 1);
+    let requests = h.provider.agent_requests();
+    assert_eq!(requests.len(), 3);
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(messages[1], json!({"role": "user", "content": side::compact_seed("SUMMARY")}));
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "c1");
+    assert_eq!(messages[3]["role"], "tool");
+    assert!(!requests[2].to_string().contains(TRIM_NOTE), "the step after apply is untrimmed");
+    assert_paired(&stored(&h.conv.history()));
+    assert_eq!(stored(&h.conv.history())[0]["content"], side::compact_seed("SUMMARY"));
+}
+
+#[test]
+fn blocked_wait_releases_the_gate_and_the_next_request_uses_the_seed() {
+    let warm = "w".repeat(400);
+    let text = "do a tool step then more";
+    let e2 = estimate_of(&[
+        json!({"role": "system", "content": prompt::system_prompt()}),
+        json!({"role": "user", "content": warm}),
+        json!({"role": "assistant", "content": "warmup"}),
+        json!({"role": "user", "content": text}),
+    ]);
+    let limit = limit_for_budget(e2 + 5, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(e2))),
+            Script::json(text_reply("done")),
+        ],
+        vec![SummaryReply::Text("SUMMARY")],
+        true,
+        Some(limit),
+        true,
+    );
+    let warm_events = h.turn(&FakeTools::default(), &warm, |_| {});
+    assert!(!usages(&warm_events)[0].trimmed, "the warm-up turn fits untrimmed");
+    let seen_requests_at_wait = Arc::new(Mutex::new(None));
+    let seen = seen_requests_at_wait.clone();
+    let events = h.turn(&FakeTools::default(), text, |ev| {
+        if matches!(ev, AgentEvent::Compaction { phase: "waiting", .. }) {
+            *seen.lock().unwrap() = Some(h.provider.agent_requests().len());
+            h.provider.release();
+        }
+    });
+    h.provider.release();
+    h.join_jobs();
+    assert_eq!(*seen_requests_at_wait.lock().unwrap(), Some(2), "no next agent request before the gate opens");
+    assert_eq!(compaction_phases(&events), ["running", "waiting", "done"]);
+    let requests = h.provider.agent_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[2].to_string().contains(TRIM_NOTE), "the request after waiting is untrimmed");
+    assert_eq!(requests[2]["messages"][1]["content"], side::compact_seed("SUMMARY"));
+    assert_paired(&stored(&h.conv.history()));
+}
+
+#[test]
+fn blocked_wait_failure_emits_one_message_and_ends_the_turn() {
+    let warm = "w".repeat(400);
+    let text = "tool step then wait";
+    let e2 = estimate_of(&[
+        json!({"role": "system", "content": prompt::system_prompt()}),
+        json!({"role": "user", "content": warm}),
+        json!({"role": "assistant", "content": "warmup"}),
+        json!({"role": "user", "content": text}),
+    ]);
+    let limit = limit_for_budget(e2 + 5, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(e2))),
+        ],
+        vec![SummaryReply::Error("503 Service Unavailable", json!({"error": "down"}))],
+        true,
+        Some(limit),
+        true,
+    );
+    h.turn(&FakeTools::default(), &warm, |_| {});
+    let events = h.turn(&FakeTools::default(), text, |ev| {
+        if matches!(ev, AgentEvent::Compaction { phase: "waiting", .. }) {
+            h.provider.release();
+        }
+    });
+    h.provider.release();
+    h.join_jobs();
+    assert_eq!(h.provider.agent_requests().len(), 2, "no more model calls after the failure");
+    let failures: Vec<String> = compaction_events(&events).into_iter()
+        .filter_map(|(phase, msg)| (phase == "failed").then_some(msg).flatten()).collect();
+    assert_eq!(failures.len(), 1, "one failure event");
+    assert!(failures[0].starts_with("Automatic compaction failed: "), "{failures:?}");
+    assert!(failures[0].ends_with("retry compaction."), "{failures:?}");
+    assert!(texts(&events).is_empty(), "the failure event is the only user-facing message");
+}
+
+#[test]
+fn failure_while_not_blocked_stops_at_the_next_loop_top() {
+    let warm = "w".repeat(400);
+    let text = "tool step then stop";
+    let estimate = first_estimate(&warm);
+    let limit = limit_for_budget(estimate * 11 / 10, 100);
+    let usage = threshold_usage(limit, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(usage))),
+        ],
+        vec![SummaryReply::Error("500 Internal Server Error", json!({"error": "boom"}))],
+        true,
+        Some(limit),
+        true,
+    );
+    let tools_gate = SummaryGate::new();
+    let tools = FakeTools { gate: Some(tools_gate.clone()), ..FakeTools::default() };
+    h.turn(&tools, &warm, |_| {});
+    h.turn(&tools, text, |ev| {
+        if matches!(ev, AgentEvent::Compaction { phase: "running", .. }) {
+            h.provider.release();
+            release_when_settled(&h, tools_gate.clone());
+        }
+    });
+    h.join_jobs();
+    assert_eq!(h.provider.agent_requests().len(), 2);
+    let events = h.events();
+    assert_eq!(compaction_events(&events).len(), 2);
+    assert_eq!(compaction_events(&events)[0].0, "running");
+    assert_eq!(compaction_events(&events)[1].0, "failed");
+    assert!(texts(&events).is_empty(), "no duplicate failure text: {:?}", texts(&events));
+}
+
+#[test]
+fn after_failure_the_next_turn_trims_and_sends_without_retrying_the_summarizer() {
+    let warm = "w".repeat(400);
+    let text = "tool step then stop";
+    let usage = estimate_of(&[
+        json!({"role": "system", "content": prompt::system_prompt()}),
+        json!({"role": "user", "content": warm}),
+        json!({"role": "assistant", "content": "warmup"}),
+        json!({"role": "user", "content": text}),
+    ]);
+    let limit = limit_for_budget(usage + 5, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(usage))),
+            Script::json(text_reply("ok")),
+        ],
+        vec![SummaryReply::Error("500 Internal Server Error", json!({"error": "boom"}))],
+        true,
+        Some(limit),
+        true,
+    );
+    let tools_gate = SummaryGate::new();
+    let tools = FakeTools { gate: Some(tools_gate.clone()), ..FakeTools::default() };
+    h.turn(&tools, &warm, |_| {});
+    h.turn(&tools, text, |ev| {
+        if matches!(ev, AgentEvent::Compaction { phase: "running", .. }) {
+            h.provider.release();
+            release_when_settled(&h, tools_gate.clone());
+        }
+    });
+    h.join_jobs();
+    assert_eq!(h.conv.compaction().phase(), Phase::Failed);
+    let events = h.turn(&FakeTools::default(), "again", |_| {});
+    h.join_jobs();
+    assert_eq!(h.provider.summary_requests().len(), 1, "still latched: no new summary call");
+    assert_eq!(h.provider.agent_requests().len(), 3, "the next turn trims and sends");
+    assert!(usages(&events)[0].trimmed);
+    assert_eq!(texts(&events), ["ok"]);
+    assert!(compaction_events(&events).is_empty(), "no second failure notice");
+    assert_eq!(h.conv.compaction().phase(), Phase::Failed);
+}
+
+#[test]
+fn retry_clears_failed_and_applies_on_success_but_is_refused_while_running() {
+    let warm = "w".repeat(400);
+    let text = "tool step then stop";
+    let estimate = first_estimate(&warm);
+    let limit = limit_for_budget(estimate * 11 / 10, 100);
+    let usage = threshold_usage(limit, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(usage))),
+            Script::json(text_reply("ok")),
+        ],
+        vec![
+            SummaryReply::Error("500 Internal Server Error", json!({"error": "boom"})),
+            SummaryReply::Text("RETRIED SUMMARY"),
+        ],
+        true,
+        Some(limit),
+        true,
+    );
+    let tools_gate = SummaryGate::new();
+    let tools = FakeTools { gate: Some(tools_gate.clone()), ..FakeTools::default() };
+    h.turn(&tools, &warm, |_| {});
+    h.turn(&tools, text, |ev| {
+        if matches!(ev, AgentEvent::Compaction { phase: "running", .. }) {
+            h.provider.release();
+            release_when_settled(&h, tools_gate.clone());
+        }
+    });
+    h.join_jobs();
+    assert_eq!(h.conv.compaction().phase(), Phase::Failed);
+    assert_eq!(h.provider.summary_requests().len(), 1);
+
+    // Hold the next summary, so a retry while Running is refused.
+    h.provider.hold(true);
+    h.retry().unwrap();
+    h.provider.summary_requests.wait_for(2);
+    assert_eq!(h.conv.compaction().phase(), Phase::Running);
+    assert_eq!(h.retry().unwrap_err(), "A compaction is already running");
+    h.provider.release();
+    h.join_jobs();
+    assert_eq!(h.provider.summary_requests().len(), 2);
+    assert_eq!(compaction_events(&h.events()).last(), Some(&("done", None)));
+    assert_eq!(stored(&h.conv.history())[0]["content"], side::compact_seed("RETRIED SUMMARY"));
+
+    let events = h.turn(&FakeTools::default(), "continue", |_| {});
+    assert_eq!(texts(&events), ["ok"]);
+    assert_eq!(h.provider.agent_requests()[2]["messages"][1]["content"], side::compact_seed("RETRIED SUMMARY"));
+}
+
+#[test]
+fn cancel_while_waiting_ends_the_turn_and_the_job_applies_later() {
+    let warm = "w".repeat(400);
+    let text = "tool step then cancel";
+    let usage = estimate_of(&[
+        json!({"role": "system", "content": prompt::system_prompt()}),
+        json!({"role": "user", "content": warm}),
+        json!({"role": "assistant", "content": "warmup"}),
+        json!({"role": "user", "content": text}),
+    ]);
+    let limit = limit_for_budget(usage + 5, 100);
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(usage))),
+        ],
+        vec![SummaryReply::Text("SUMMARY")],
+        true,
+        Some(limit),
+        true,
+    );
+    h.turn(&FakeTools::default(), &warm, |_| {});
+    let events = h.turn(&FakeTools::default(), text, |ev| {
+        if matches!(ev, AgentEvent::Compaction { phase: "waiting", .. }) {
+            h.cancel.cancel();
+        }
+    });
+    assert_eq!(compaction_phases(&events), ["running", "waiting", "running"]);
+    h.provider.release();
+    assert_eq!(h.provider.agent_requests().len(), 2);
+    h.job_cancels.wait_for(1);
+    assert!(!h.job_cancels.snapshot()[0].is_cancelled(), "the job has its own cancel token");
+    h.provider.release();
+    h.join_jobs();
+    assert_eq!(compaction_phases(&h.events()), ["running", "waiting", "running", "done"]);
+    assert_eq!(stored(&h.conv.history())[0]["content"], side::compact_seed("SUMMARY"));
+}
+
+#[test]
+fn reset_restore_and_adopt_discard_a_running_job() {
+    let warm = "w".repeat(400);
+    let text = "work to discard";
+    let estimate = first_estimate(&warm);
+    let limit = limit_for_budget(estimate * 11 / 10, 100);
+    let usage = threshold_usage(limit, 100);
+    for operation in ["reset", "restore", "adopt"] {
+        let h = CompactionHarness::new(
+            vec![
+                Script::json(text_reply("warmup")),
+                Script::json(with_usage(text_reply("first"), u64::from(usage))),
+            ],
+            vec![SummaryReply::Text("SUMMARY")],
+            true,
+            Some(limit),
+            true,
+        );
+        h.turn(&FakeTools::default(), &warm, |_| {});
+        let events = h.turn(&FakeTools::default(), text, |_| {});
+        assert_eq!(compaction_phases(&events), ["running"]);
+        h.job_cancels.wait_for(1);
+        match operation {
+            "reset" => h.conv.reset().unwrap(),
+            "restore" => h.conv.restore(
+                "ses_00000000000000000000000000000042".into(),
+                History::from_messages(vec![json!({"role": "user", "content": "loaded"})]),
+                Vec::new(),
+                false,
+            ),
+            "adopt" => h.conv.adopt(
+                "ses_00000000000000000000000000000043".into(),
+                History::from_messages(vec![json!({"role": "user", "content": "adopted"})]),
+                Vec::new(),
+            ),
+            _ => unreachable!(),
+        }
+        assert!(h.job_cancels.snapshot()[0].is_cancelled(), "the job token was aborted");
+        h.provider.release();
+        h.join_jobs();
+        assert_eq!(h.conv.compaction().phase(), Phase::Idle, "{operation}");
+        assert_eq!(compaction_events(&h.events()), [("running", None)], "{operation}: no apply or failure event");
+        let expected = match operation {
+            "reset" => Vec::new(),
+            "restore" => vec![json!({"role": "user", "content": "loaded"})],
+            _ => vec![json!({"role": "user", "content": "adopted"})],
+        };
+        assert_eq!(stored(&h.conv.history()), expected, "{operation}");
+    }
+}
+
+#[test]
+fn fit_time_idle_trigger_uses_turn_start_and_lets_the_step_run_trimmed() {
+    let first = "a".repeat(4_000);
+    let second = "z".repeat(8_000);
+    let budget = 8_000;
+    let limit = limit_for_budget(budget, 100);
+    let h = CompactionHarness::new(
+        vec![Script::json(text_reply("first")), Script::json(text_reply("second"))],
+        vec![SummaryReply::Text("SUMMARY")],
+        false,
+        Some(limit),
+        true,
+    );
+    let first_events = h.turn(&FakeTools::default(), &first, |_| {});
+    assert!(!usages(&first_events)[0].trimmed, "the first request fits untrimmed");
+    assert!(h.provider.summary_requests().is_empty());
+    let events = h.turn(&FakeTools::default(), &second, |_| {});
+    h.join_jobs();
+    assert_eq!(compaction_phases(&h.events()), ["running", "done"]);
+    assert_eq!(h.provider.summary_requests().len(), 1);
+    assert_eq!(texts(&events), ["second"], "the trimmed step proceeds");
+    assert!(usages(&events)[0].trimmed, "the step itself was trimmed");
+    let requests = h.provider.agent_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].to_string().contains(TRIM_NOTE));
+    let seed = side::compact_seed("SUMMARY");
+    assert_eq!(stored(&h.conv.history())[0]["content"], seed);
+    assert_eq!(stored(&h.conv.history())[1]["content"], second);
+    assert_eq!(stored(&h.conv.history())[2]["content"], "second");
+}
+
+#[test]
+fn a_trimmed_request_below_threshold_still_triggers_compaction() {
+    let warm = "w".repeat(400);
+    let text = "long enough to trim";
+    let estimate = first_estimate(&warm);
+    let limit = limit_for_budget(estimate + 5, 100);
+    let usage = estimate / 2;
+    assert!(!compaction::over_threshold(usage, Some(limit), 100), "below the threshold");
+    let h = CompactionHarness::new(
+        vec![
+            Script::json(text_reply("warmup")),
+            Script::json(with_usage(tool_reply(&[("c1", "get_cwd", "{}")]), u64::from(usage))),
+            Script::json(text_reply("done")),
+        ],
+        vec![SummaryReply::Text("SUMMARY")],
+        true,
+        Some(limit),
+        true,
+    );
+    h.turn(&FakeTools::default(), &warm, |_| {});
+    let events = h.turn(&FakeTools::default(), text, |_| {});
+    assert_eq!(compaction_phases(&events), ["running"], "the trimmed request triggered it");
+    assert!(usages(&events)[0].trimmed);
+    h.provider.summary_requests.wait_for(1);
+    h.provider.release();
+    h.join_jobs();
+    assert_eq!(compaction_phases(&h.events()), ["running", "done"]);
+    assert_eq!(stored(&h.conv.history())[0]["content"], side::compact_seed("SUMMARY"));
+}
+
+#[test]
+fn without_a_known_limit_compaction_never_triggers() {
+    let h = CompactionHarness::new(
+        vec![Script::json(with_usage(text_reply("answer"), 100_000))],
+        vec![],
+        false,
+        None,
+        true,
+    );
+    let events = h.turn(&FakeTools::default(), "hello", |_| {});
+    h.join_jobs();
+    assert!(compaction_events(&events).is_empty());
+    assert!(h.provider.summary_requests().is_empty());
+    assert_eq!(stored(&h.conv.history()), vec![
+        json!({"role": "user", "content": "hello"}),
+        json!({"role": "assistant", "content": "answer"}),
+    ]);
 }

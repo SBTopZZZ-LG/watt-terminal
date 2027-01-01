@@ -38,7 +38,7 @@ describe('emptyRecord', () => {
     expect(r.queue).toEqual([]);
     expect(r.agentReq).toBeNull();
     expect(r.transcript.items).toEqual([]);
-    expect(chatBadges(r)).toEqual({ busy: false, approval: false, question: false });
+    expect(chatBadges(r)).toEqual({ busy: false, compacting: false, approval: false, question: false });
   });
 });
 
@@ -68,6 +68,20 @@ describe('reduceBackgroundEvent: transcript', () => {
   it('leaves a session event (the terminal\'s own) alone', () => {
     const r = emptyRecord();
     expect(reduceBackgroundEvent(r, { type: 'levels', levels: [] } as unknown as WireEvent, 1)).toBe(r);
+  });
+
+  it('tracks compaction for a hidden chat, and a turn ending does not clear it', () => {
+    const running = reduceBackgroundEvent(busyRecord(), { type: 'compaction', phase: 'running' }, 2);
+    expect(running.transcript.compaction).toBe('running');
+    expect(chatBadges(running).compacting).toBe(true);
+    expect(chatBadges(running).busy).toBe(true);
+    const waiting = reduceBackgroundEvent(running, { type: 'compaction', phase: 'waiting' }, 3);
+    expect(waiting.transcript.compaction).toBe('waiting');
+    const afterDone = reduceBackgroundEvent(waiting, { type: 'done' }, 4);
+    expect(afterDone.transcript.compaction).toBe('waiting');
+    const failed = reduceBackgroundEvent(afterDone, { type: 'compaction', phase: 'failed', message: 'timed out' }, 5);
+    expect(failed.transcript.compaction).toBe('failed');
+    expect(failed.transcript.items[failed.transcript.items.length - 1]).toEqual({ id: 2, kind: 'compaction_failed', message: 'timed out' });
   });
 });
 
@@ -150,6 +164,25 @@ describe('backgroundAttention', () => {
     ]);
     expect(backgroundAttention(['main', null, 'c3', 'c4'], r, 'main')).toEqual({ chatId: 'c3', label: 'Chat 3', kind: 'approval' });
     expect(backgroundAttention(['main', null, null], r, 'main')).toBeNull();
+  });
+
+  it('prioritises approval > question > failed compaction > compaction, naming the chat by slot', () => {
+    const compaction = (phase: string, message?: string): WireEvent =>
+      ({ type: 'compaction', phase, ...(message !== undefined ? { message } : {}) }) as WireEvent;
+    const rec = (events: WireEvent[]): ChatRecord =>
+      events.reduce((r, ev, i) => reduceBackgroundEvent(r, ev, i + 1), emptyRecord());
+    const map = new Map<string, ChatRecord>([
+      ['c2', rec([compaction('running')])],
+      ['c3', rec([compaction('failed', 'timed out')])],
+      ['c4', rec([question('q4')])],
+    ]);
+    expect(backgroundAttention(['main', 'c2', 'c3', 'c4'], map, 'main')).toEqual({ chatId: 'c4', label: 'Chat 4', kind: 'question' });
+    map.delete('c4');
+    expect(backgroundAttention(['main', 'c2', 'c3'], map, 'main')).toEqual({ chatId: 'c3', label: 'Chat 3', kind: 'compaction_failed' });
+    map.delete('c3');
+    expect(backgroundAttention(['main', 'c2'], map, 'main')).toEqual({ chatId: 'c2', label: 'Chat 2', kind: 'compaction' });
+    map.set('c5', rec([approval('a5')]));
+    expect(backgroundAttention(['main', 'c2', 'c5'], map, 'main')).toEqual({ chatId: 'c5', label: 'Chat 3', kind: 'approval' });
   });
 });
 
@@ -306,5 +339,18 @@ describe('restoredChats', () => {
     expect(records.get('c2')!.conversationId).toBe('ses_two');
     expect(records.get('c2')!.transcript.items).toEqual([]);
     expect(records.get('main')!.conversationId).toBe('ses_main');
+  });
+
+  it('seeds running and failed compaction phases from ChatInfo', () => {
+    const { records } = restoredChats([
+      { id: 'main', conversation_id: 'ses_main', compaction: null },
+      { id: 'c2', conversation_id: 'ses_two', compaction: { phase: 'running' } },
+      { id: 'c3', conversation_id: 'ses_three', compaction: { phase: 'failed', message: 'Summarizer timed out.' } },
+    ]);
+    expect(records.get('main')!.transcript.compaction).toBeNull();
+    expect(records.get('c2')!.transcript.compaction).toBe('running');
+    expect(records.get('c2')!.transcript.items).toEqual([]);
+    expect(records.get('c3')!.transcript.compaction).toBe('failed');
+    expect(records.get('c3')!.transcript.items).toEqual([{ id: 1, kind: 'compaction_failed', message: 'Summarizer timed out.' }]);
   });
 });

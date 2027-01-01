@@ -28,4 +28,10 @@ describe('AgentActivityToast', () => {
     const html = renderToStaticMarkup(<AgentActivityToast dock="left" text="run_command · List files" onOpen={() => {}} />);
     expect(html).toContain('run_command · List files');
   });
+
+  it('uses the compaction title when given one', () => {
+    const html = renderToStaticMarkup(<AgentActivityToast dock="right" text="Compacting chat…" title="Compacting chat" onOpen={() => {}} />);
+    expect(html).toContain('<span class="agent-activity-title">Compacting chat</span>');
+    expect(html).not.toContain('Agent is working');
+  });
 });

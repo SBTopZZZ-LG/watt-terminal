@@ -379,6 +379,14 @@ pub enum AgentEvent {
     /// The context usage of a model request: emitted before the request is sent, and again with the provider's own count
     /// once a reply reports it. The wire type is `context_usage` (see core/chat/context).
     ContextUsage(ContextUsage),
+    /// Automatic context compaction. `phase` is "running" (a summarizer job started), "waiting" (a step blocked on
+    /// it rather than pruning), "done" (its summary was applied in place) or "failed" (`message` explains why; the
+    /// turn ends and the user can send a message to continue trimmed or retry). The wire type is `compaction`.
+    Compaction {
+        phase: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     /// A quiet note for the transcript (the project instructions in use, the trim note's backend cousin).
     /// Shown muted, never stored in the history.
     Notice { text: String },
