@@ -415,6 +415,11 @@ pub trait AgentTools {
     fn terminal_id(&self) -> Option<String> {
         None
     }
+    /// The id of the terminal an approval card names. Unlike `terminal_id`, this is set whenever the call has a concrete
+    /// terminal, even when it is the chat's only one (see core/terminals `TerminalView`). None for a single session.
+    fn approval_terminal(&self) -> Option<String> {
+        self.terminal_id()
+    }
     /// The ids of the terminals of the chat, the default first. Empty for a single session.
     fn terminal_ids(&self) -> Vec<String> {
         Vec::new()

@@ -51,7 +51,7 @@ Settings, then “Approvals”:
 - “Let the agent integrate shells without asking” is off by default. Saved as soon as you change it.
 - “Mode”, the rules and “Remote shells” save with “Save approvals” (“Undo changes” discards draft edits). “Try a command” and “Check” test the saved settings without running anything.
 Approve-all is the approval chip above (manual or bypass). Approval cards in the chat show “Approve (Enter)” and “Deny (Esc)”; an approval toast shows “Approve”, “Deny” and “Show”.
-An approval card names the terminal it is for (a `Terminal 1 · title` form). Approve-all applies to the shell it was turned on in: another shell's commands still ask (see “Remote shells”).
+An approval card names the terminal it is for (a `Terminal 1 · title` form), even in a single-terminal chat. Approve-all follows the terminal tab in front (the shell on top): another shell's commands still ask (see “Remote shells”).
 
 ## Skills
 Settings, then “Skills”:

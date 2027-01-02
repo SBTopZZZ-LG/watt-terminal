@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use watt_terminal_lib::core::agent::{self, AgentCtx, AgentEvent, ApprovalGate, Steer, SteerItem, SteerMode, TurnRules, UserMessage};
-use watt_terminal_lib::core::chat::agent_loop::{agent_record_note, Conversation, LlmAgent, LlmSettings};
+use watt_terminal_lib::core::chat::agent_loop::{agent_record_note, model_key, Conversation, LlmAgent, LlmSettings};
 use watt_terminal_lib::core::chat::attachments::{Attachment, Resolver};
 use watt_terminal_lib::core::chat::compaction::{self, Phase, Spawner};
 use watt_terminal_lib::core::chat::context::{self, Calibrator, ContextUsage};
@@ -2567,7 +2567,7 @@ fn a_model_that_refuses_images_gets_the_request_once_more_without_them() {
     assert_eq!(body_of(&requests[1])["messages"][1]["content"], json!(format!("what is this?\n\n{PLACEHOLDER}")));
     assert_eq!(texts(&events), ["I can read the text.", NO_VISION], "the reply, then the one notice");
     assert!(matches!(events.last(), Some(AgentEvent::Done)));
-    assert!(conv.no_vision().lock().unwrap().contains(MODEL), "the model is remembered");
+    assert!(conv.no_vision().lock().unwrap().contains(&model_key(&provider.url, MODEL)), "the model is remembered");
 }
 
 #[test]
@@ -3109,7 +3109,7 @@ fn an_overflow_that_names_the_limit_is_retried_at_it_and_the_learned_limit_appli
     assert!(raw_estimate(&retry) <= budget_of(named, 512) as u32, "the retry fits the named limit");
     assert!(body_of(&requests[2])["messages"][0]["content"].as_str().unwrap().contains(TRIM_NOTE), "the next call of the turn is trimmed up front");
     assert_eq!(texts(&events), ["done"], "the turn ends with the answer, not a stop at the call cap");
-    assert_eq!(conv.learned_limits().lock().unwrap().get(MODEL), Some(&named));
+    assert_eq!(conv.learned_limits().lock().unwrap().get(&model_key(&provider.url, MODEL)), Some(&named));
     let reported = usages(&events);
     assert_eq!(reported[0].limit, Some(1_000_000), "before learning, usage reports the configured limit");
     assert!(
@@ -3142,7 +3142,7 @@ fn an_overflow_that_names_no_limit_is_retried_at_seventy_percent_of_the_estimate
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     let expected = limit_for(raw * 7 / 10, 512);
-    assert_eq!(conv.learned_limits().lock().unwrap().get(MODEL), Some(&expected));
+    assert_eq!(conv.learned_limits().lock().unwrap().get(&model_key(&provider.url, MODEL)), Some(&expected));
     let retry = body_of(&requests[1]);
     assert!(retry["messages"][0]["content"].as_str().unwrap().contains(TRIM_NOTE));
     assert!(raw_estimate(&retry) <= budget_of(expected, 512) as u32);
@@ -3204,7 +3204,7 @@ fn an_overflow_naming_a_limit_that_is_not_below_the_one_in_force_is_not_retried(
 
     assert_eq!(provider.requests().len(), 1, "the same request with the same limit would fail the same way");
     assert_eq!(texts(&events), ["The provider returned HTTP 400: This model's maximum context length is 128000 tokens."]);
-    assert_eq!(conv.learned_limits().lock().unwrap().get(MODEL), None);
+    assert_eq!(conv.learned_limits().lock().unwrap().get(&model_key(&provider.url, MODEL)), None);
 }
 
 #[test]
@@ -3245,7 +3245,7 @@ fn an_image_refusal_after_the_overflow_retry_still_gets_the_image_retry_and_the_
     assert_eq!(requests.len(), 3, "overflow, the refused retry, and the image-free retry");
     assert!(carries_image(&requests[1]) && !carries_image(&requests[2]));
     assert_eq!(texts(&events), ["text only", NO_VISION]);
-    assert!(conv.no_vision().lock().unwrap().contains(MODEL), "the refusal is remembered");
+    assert!(conv.no_vision().lock().unwrap().contains(&model_key(&provider.url, MODEL)), "the refusal is remembered");
 }
 
 #[test]
@@ -3282,10 +3282,11 @@ fn the_learned_limit_survives_a_reset_and_a_restore_and_the_smaller_of_it_and_th
     let small = limit_for(raw * 3 / 4, 512);
     let big = limit_for(raw * 2, 512);
     let conv = Conversation::new().unwrap();
-    conv.learned_limits().lock().unwrap().insert(MODEL.to_string(), small);
+    let provider = serve(vec![Script::json(text_reply("a"))]);
+    let key = model_key(&provider.url, MODEL);
+    conv.learned_limits().lock().unwrap().insert(key.clone(), small);
 
     // The configured limit is large and the learned one small: the request is trimmed to the learned one.
-    let provider = serve(vec![Script::json(text_reply("a"))]);
     conv.restore(conv.id(), long_history(12), Vec::new(), false);
     let s = LlmSettings { context_limit: Some(big), max_tokens: Some(512), ..settings(&provider.url, false) };
     turn(&mut agent_for(&s, &conv, Arc::new(TurnCancel::new())), &FakeTools::default(), &auto_gate(), "now");
@@ -3293,12 +3294,12 @@ fn the_learned_limit_survives_a_reset_and_a_restore_and_the_smaller_of_it_and_th
 
     // A reset and a restore keep what was learned.
     conv.reset().unwrap();
-    assert_eq!(conv.learned_limits().lock().unwrap().get(MODEL), Some(&small));
+    assert_eq!(conv.learned_limits().lock().unwrap().get(&key), Some(&small));
     conv.restore(conv.id(), long_history(12), Vec::new(), false);
-    assert_eq!(conv.learned_limits().lock().unwrap().get(MODEL), Some(&small));
+    assert_eq!(conv.learned_limits().lock().unwrap().get(&key), Some(&small));
 
     // The configured limit is small and the learned one large: the configured one applies.
-    conv.learned_limits().lock().unwrap().insert(MODEL.to_string(), big);
+    conv.learned_limits().lock().unwrap().insert(key, big);
     let provider = serve(vec![Script::json(text_reply("b"))]);
     let s = LlmSettings { context_limit: Some(small), max_tokens: Some(512), ..settings(&provider.url, false) };
     let events = turn(&mut agent_for(&s, &conv, Arc::new(TurnCancel::new())), &FakeTools::default(), &auto_gate(), "now");
@@ -4812,4 +4813,85 @@ fn without_a_known_limit_compaction_never_triggers() {
         json!({"role": "user", "content": "hello"}),
         json!({"role": "assistant", "content": "answer"}),
     ]);
+}
+
+/// A non-streamed reply with no text, no reasoning and no tool calls.
+fn empty_reply() -> Value {
+    json!({"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": null}}]})
+}
+
+#[test]
+fn an_empty_reply_is_retried_once_and_a_good_reply_is_used() {
+    let provider = serve(vec![Script::json(empty_reply()), Script::json(text_reply("good"))]);
+    let conv = Conversation::new().unwrap();
+    let mut agent = agent_for(&settings(&provider.url, false), &conv, Arc::new(TurnCancel::new()));
+    let events = turn(&mut agent, &FakeTools::default(), &no_gate(), "hello");
+
+    assert_eq!(provider.requests().len(), 2, "the empty reply was retried once");
+    assert_eq!(texts(&events), ["good"], "no empty-reply notice when the retry answers");
+    assert!(matches!(events.last(), Some(AgentEvent::Done)));
+    assert_eq!(stored(&conv.history()), vec![
+        json!({"role": "user", "content": "hello"}),
+        json!({"role": "assistant", "content": "good"}),
+    ], "only the good reply is stored");
+}
+
+#[test]
+fn two_empty_replies_emit_the_notice_and_end_the_turn() {
+    let provider = serve(vec![Script::json(empty_reply()), Script::json(empty_reply())]);
+    let conv = Conversation::new().unwrap();
+    let mut agent = agent_for(&settings(&provider.url, false), &conv, Arc::new(TurnCancel::new()));
+    let events = turn(&mut agent, &FakeTools::default(), &no_gate(), "hello");
+
+    assert_eq!(provider.requests().len(), 2, "only one empty retry per model call");
+    assert!(texts(&events).is_empty(), "the empty-reply notice is not an assistant text item");
+    assert_eq!(
+        events.iter().filter_map(|e| match e {
+            AgentEvent::Notice { text } => Some(text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>(),
+        ["The model returned an empty reply."],
+        "the notice is a muted notice event",
+    );
+    assert!(matches!(events.last(), Some(AgentEvent::Done)));
+    assert_eq!(stored(&conv.history()), vec![
+        json!({"role": "user", "content": "hello"}),
+        json!({"role": "assistant", "content": null}),
+    ], "the second empty reply is stored as before");
+}
+
+#[test]
+fn model_memos_are_keyed_by_endpoint_and_model() {
+    let conv = Conversation::new().unwrap();
+    let dir = StoreDir::new("endpoint-key");
+    let store = dir.store();
+
+    // no_vision learned on one endpoint does not apply to the same model on another endpoint.
+    let first = serve(vec![refused_images(), Script::json(text_reply("text only"))]);
+    let mut a = agent_for(&settings(&first.url, false), &conv, Arc::new(TurnCancel::new())).with_attachments(store.clone());
+    turn_message(&mut a, &FakeTools::default(), &no_gate(), &image_message(&store, &conv, "look", 1));
+    assert!(conv.no_vision().lock().unwrap().contains(&model_key(&first.url, MODEL)));
+    let second = serve(vec![Script::json(text_reply("vision"))]);
+    let mut b = agent_for(&settings(&second.url, false), &conv, Arc::new(TurnCancel::new())).with_attachments(store.clone());
+    let events = turn_message(&mut b, &FakeTools::default(), &no_gate(), &image_message(&store, &conv, "look", 2));
+    assert!(carries_image(&second.requests()[0]), "another endpoint still gets the image");
+    assert_eq!(texts(&events), ["vision"], "no no-vision notice from the other endpoint");
+
+    // learned_limits on one endpoint do not trim the same model on another endpoint.
+    let overflow = serve(vec![
+        overflow_400("This model's maximum context length is 32768 tokens."),
+        Script::json(text_reply("ok")),
+    ]);
+    conv.restore(conv.id(), long_history(12), Vec::new(), false);
+    let s1 = LlmSettings { context_limit: Some(1_000_000), max_tokens: Some(512), ..settings(&overflow.url, false) };
+    turn(&mut agent_for(&s1, &conv, Arc::new(TurnCancel::new())).with_limits(
+        LimitsSettings { max_model_calls: 2, model_calls_unlimited: false, ..LimitsSettings::default() }
+    ), &FakeTools::default(), &auto_gate(), "now");
+    assert!(conv.learned_limits().lock().unwrap().contains_key(&model_key(&overflow.url, MODEL)));
+
+    let other = serve(vec![Script::json(text_reply("fine"))]);
+    let s2 = LlmSettings { context_limit: Some(1_000_000), max_tokens: Some(512), ..settings(&other.url, false) };
+    turn(&mut agent_for(&s2, &conv, Arc::new(TurnCancel::new())), &FakeTools::default(), &auto_gate(), "again");
+    assert!(!last_body(&other)["messages"][0]["content"].as_str().unwrap().contains(TRIM_NOTE),
+        "the other endpoint has no learned limit");
 }

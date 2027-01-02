@@ -456,6 +456,34 @@ fn top_key_of(tab: Option<&Tab>) -> u64 {
     tab.map_or(LOCAL_KEY, |tab| tab.session.top_key())
 }
 
+/// The tab `session_id` when it belongs to `chat_id`. Generic over the tab type, so the ownership rule is testable
+/// without a PTY.
+fn tab_in_chat<T>(
+    tabs: Vec<Arc<T>>,
+    chat_id: &str,
+    session_id: &str,
+    id: impl Fn(&T) -> &str,
+    owner: impl Fn(&T) -> Option<String>,
+) -> Option<Arc<T>> {
+    tabs.into_iter()
+        .find(|tab| id(tab.as_ref()) == session_id && owner(tab.as_ref()).as_deref() == Some(chat_id))
+}
+
+/// The chat and the approve-all level of the active tab when it belongs to the chat, else of the default terminal.
+/// The level comes from the terminal, not the frontend.
+fn chat_and_active_level(
+    reg: &Reg,
+    chats: &ChatReg,
+    chat_id: &str,
+    session_id: Option<&str>,
+) -> Result<(Arc<Chat>, u64), String> {
+    let (chat, default) = chat_and_default(reg, chats, chat_id)?;
+    let active = session_id.and_then(|id| {
+        tab_in_chat(reg.snapshot(), &chat.id, id, |tab| &tab.id, |tab| tab.owner_id())
+    });
+    Ok((chat, top_key_of(active.as_deref().or(default.as_deref()))))
+}
+
 /// The terminals of a chat for an agent turn (see `ChatTerminals::new`): the registry's tabs of the chat, read on every
 /// call, so a terminal assigned or unassigned during a turn is seen by the next call.
 fn chat_terminals(app: tauri::AppHandle, chat_id: String) -> impl Fn() -> Vec<Arc<dyn Terminal>> + Send + Sync + 'static {
@@ -706,7 +734,7 @@ async fn start_session(
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
 ) -> Result<StartResult, String> {
-    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None, None, true)
+    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None, None, None, true)
 }
 
 /// Starts a new shell when the terminal has exited: the dead tab is removed and a fresh one spawned under the same id,
@@ -743,6 +771,7 @@ async fn restart_session(
             on_events,
             None,
             None,
+            None,
             true,
         );
     };
@@ -760,9 +789,12 @@ async fn restart_session(
             on_events,
             None,
             None,
+            None,
             true,
         );
     }
+    // Read the old shell's directory before removing it, so a local restart can open in the same folder.
+    let start_dir = restart_start_dir(old.session.cwd().as_ref());
     let owner = old.owner_id();
     let seq = old.seq;
     let Some(chat) = owner.as_deref().and_then(|id| chats.get(id)).filter(|chat| !chat.closed.load(Ordering::SeqCst))
@@ -781,6 +813,7 @@ async fn restart_session(
             on_events,
             None,
             Some(seq),
+            start_dir,
             false,
         ) {
             Ok(result) => Ok(result),
@@ -830,6 +863,7 @@ async fn restart_session(
         on_events,
         owner,
         Some(seq),
+        start_dir,
         false,
     ) {
         Ok(result) => {
@@ -851,10 +885,20 @@ async fn restart_session(
     }
 }
 
+/// The local directory a restarted shell should open in: the old tab's live cwd when its host is this machine and the
+/// directory still exists. A nested/remote shell or a directory that is gone keeps the default start directory.
+fn restart_start_dir(cwd: Option<&Cwd>) -> Option<PathBuf> {
+    let cwd = cwd.filter(|cwd| is_local_cwd(cwd))?;
+    let path = PathBuf::from(&cwd.path);
+    path.is_dir().then_some(path)
+}
+
 /// Attaches to the tab `session_id`, spawning its shell first if there is none. `shim_id` names the shim directory on
-/// spawn. `owner` is the chat a restarted tab keeps, `seq` its kept order; a fresh spawn has neither, except `MAIN`,
-/// which joins chat `MAIN`. `bootstrap_main` lets a start attach `MAIN` to chat `MAIN`: a restart never bootstraps, so
-/// a moved `main` tab is not pulled back and taking the gate cannot deadlock against `assign_tab`.
+/// spawn, `start_dir` the directory a restarted local shell opens in (None keeps the shell's default). `owner` is the
+/// chat a restarted tab keeps, `seq` its kept order; a fresh spawn has neither, except `MAIN`, which joins chat `MAIN`.
+/// `bootstrap_main` lets a start attach `MAIN` to chat `MAIN` only when it is a fresh spawn: an existing tab re-attaching
+/// on page reload keeps its ownership (hide-from-agent / closed-main stays), a moved `main` tab is not pulled back, and
+/// taking the gate cannot deadlock against `assign_tab`. A restart never bootstraps.
 #[allow(clippy::too_many_arguments)]
 fn attach_or_spawn(
     fs_dirs: FsDirs,
@@ -868,6 +912,7 @@ fn attach_or_spawn(
     on_events: Channel<Value>,
     owner: Option<String>,
     seq: Option<u64>,
+    start_dir: Option<PathBuf>,
     bootstrap_main: bool,
 ) -> Result<StartResult, String> {
     let mut pending = Some((on_data, on_events));
@@ -875,7 +920,7 @@ fn attach_or_spawn(
         let (data, events) = pending.take().ok_or("channels already used")?;
         let channels = Arc::new(Channels::default());
         channels.attach(data, events);
-        let cfg = SpawnConfig { rows, cols, real_zdotdir: None, histfile: dev_histfile() };
+        let cfg = SpawnConfig { rows, cols, real_zdotdir: None, histfile: dev_histfile(), start_dir };
         let session = Session::spawn(shim_id, cfg, Box::new(RawSink(channels.clone()))).map_err(io_err)?;
         session.set_event_sink(Arc::new(EventsSink(channels.clone())));
         Ok(Tab {
@@ -892,14 +937,13 @@ fn attach_or_spawn(
     if let Some((data, events)) = pending.take() {
         reattach_channels(&tab.channels, data, events, || tab.session.reset_flow_control());
     }
-    if bootstrap_main
+    if spawned
+        && bootstrap_main
         && let Some(chat_id) = owner_for_session(session_id)
     {
-        // A new or unowned tab joins its chat on start; one moved to another chat stays there.
-        if spawned || tab.owner_id().is_none() {
-            ensure_chat(chats, chat_id)?;
-            assign_tab(reg, chats, chat_id, session_id, true)?;
-        }
+        // Only a fresh `main` spawn claims chat `main`; an existing tab keeps its owner on reload.
+        ensure_chat(chats, chat_id)?;
+        assign_tab(reg, chats, chat_id, session_id, true)?;
     }
     Ok(StartResult { spawned, nonce: tab.session.nonce().to_string() })
 }
@@ -1011,9 +1055,10 @@ fn auto_compact(service: Option<&SettingsService>) -> bool {
 }
 
 /// The context limit for a side call on `chat` with `settings`: the smaller of the configured limit and the one learned
-/// for `settings.model`, with either side optional (same rule as `LlmAgent::effective_limit`).
+/// for this endpoint and model (same rule as `LlmAgent::effective_limit`).
 fn effective_limit_for(chat: &Chat, settings: &LlmSettings) -> Option<u32> {
-    let learned = lock(&chat.conversation.learned_limits()).get(&settings.model).copied();
+    let key = agent_loop::model_key(&settings.chat_url, &settings.model);
+    let learned = lock(&chat.conversation.learned_limits()).get(&key).copied();
     match (settings.context_limit, learned) {
         (Some(configured), Some(learned)) => Some(configured.min(learned)),
         (configured, learned) => configured.or(learned),
@@ -1147,6 +1192,10 @@ async fn agent_message(
     .await?;
     let cancel = Arc::new(TurnCancel::new());
     let (history, todos, conversation_id) = chat.begin_turn(&cancel)?;
+    // A model change resets this conversation's calibration and offered-tools baseline before the turn builds its agent.
+    if let Some((llm_settings, _)) = &chosen {
+        chat.conversation.observe_model(&agent_loop::model_key(&llm_settings.chat_url, &llm_settings.model));
+    }
     // Opened for an agent turn only: side commands also take the slot through `begin_turn`, and never get a mailbox.
     chat.steer.open();
     // The default terminal and the project instructions come from the terminal's live working directory, read after the
@@ -1434,10 +1483,16 @@ fn restore_conversation_approval(chat: &Chat, bypass: bool) {
 }
 
 #[tauri::command]
-fn set_auto_approve(chat_id: String, on: bool, reg: State<'_, Reg>, chats: State<'_, ChatReg>, persist: State<'_, PersistState>) -> Result<(), String> {
-    // The shell on top is the level approve-all is tied to. The terminal supplies it, not the frontend.
-    let (chat, tab) = chat_and_default(&reg, &chats, &chat_id)?;
-    change_conversation_approval(&chat, top_key_of(tab.as_deref()), persist.0.as_deref(), on)
+fn set_auto_approve(
+    chat_id: String,
+    on: bool,
+    session_id: Option<String>,
+    reg: State<'_, Reg>,
+    chats: State<'_, ChatReg>,
+    persist: State<'_, PersistState>,
+) -> Result<(), String> {
+    let (chat, level) = chat_and_active_level(&reg, &chats, &chat_id, session_id.as_deref())?;
+    change_conversation_approval(&chat, level, persist.0.as_deref(), on)
 }
 
 /// Approve-all as the shell on top sees it: `auto` is on (in whichever shell), `suspended` is on but was switched on in
@@ -1451,12 +1506,13 @@ struct AutoApproveState {
 #[tauri::command]
 fn auto_approve_state(
     chat_id: String,
+    session_id: Option<String>,
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
     settings: State<'_, SettingsState>,
 ) -> Result<AutoApproveState, String> {
-    let (chat, tab) = chat_and_default(&reg, &chats, &chat_id)?;
-    let state = chat.approvals.auto_state_across(top_key_of(tab.as_deref()), follows_local(settings.0.as_deref()));
+    let (chat, level) = chat_and_active_level(&reg, &chats, &chat_id, session_id.as_deref())?;
+    let state = chat.approvals.auto_state_across(level, follows_local(settings.0.as_deref()));
     Ok(AutoApproveState { auto: state != AutoState::Off, suspended: state == AutoState::Suspended })
 }
 
@@ -2120,14 +2176,35 @@ async fn retry_compaction(
     Ok(())
 }
 
-/// Best-effort redactor for a fork: the active model's known secrets when a model is configured, else only the
-/// credential-shaped patterns. Reading settings touches the Keychain, so callers run this on the blocking pool.
+/// Best-effort redactor for a fork or an OS notification: the active model's known secrets when a model is configured,
+/// else only the credential-shaped patterns. Reading settings touches the Keychain, so callers run this on the blocking pool.
 fn fork_redactor(service: Option<&SettingsService>, conversation_id: &str) -> Redactor {
     choose_llm(service)
         .ok()
         .flatten()
         .map(|(llm, _)| llm.redactor(conversation_id))
         .unwrap_or_else(|| Redactor::new(Vec::new()))
+}
+
+/// Redacts text shown outside the app (OS notification bodies) with the best-effort active redactor. Pure, so the
+/// known-secret scrubbing and the fallback with no model are unit-testable without a chat.
+fn redact_notification_text_with(service: Option<&SettingsService>, conversation_id: &str, text: &str) -> String {
+    fork_redactor(service, conversation_id).redact(text)
+}
+
+/// Redacts a notification body before the frontend hands it to the OS: tool arguments and approval text can carry a
+/// secret that the model/disk redactor never sees. A missing chat uses an empty conversation id (no resolved headers),
+/// so the credential-shaped patterns still apply.
+#[tauri::command]
+async fn redact_notification_text(
+    chat_id: String,
+    text: String,
+    chats: State<'_, ChatReg>,
+    settings: State<'_, SettingsState>,
+) -> Result<String, String> {
+    let conversation_id = chats.get(&chat_id).map(|chat| chat.conversation.id()).unwrap_or_default();
+    let service = settings.0.clone();
+    blocking(move || Ok(redact_notification_text_with(service.as_deref(), &conversation_id, &text))).await
 }
 
 /// Forks the live conversation: the same messages, todos and context usage under a new id, with the old
@@ -2713,6 +2790,7 @@ pub fn run() {
             set_skills_settings,
             answer_integration,
             answer_questions,
+            redact_notification_text,
             test_approval,
             approval_builtin_deny,
             provider_presets,
@@ -2957,10 +3035,44 @@ mod tests {
     }
 
     #[test]
+    fn active_terminal_is_used_only_when_it_belongs_to_the_chat() {
+        let fake = |id: &'static str, owner: Option<&'static str>| Arc::new((id, owner));
+        let tabs = vec![
+            fake("t1", Some("main")),
+            fake("t2", Some("main")),
+            fake("t3", Some("c1")),
+            fake("t4", None),
+        ];
+        let find = |chat_id: &str, session_id: &str| {
+            tab_in_chat(tabs.clone(), chat_id, session_id, |t| t.0, |t| t.1.map(str::to_string))
+                .map(|t| t.0)
+        };
+        assert_eq!(find("main", "t2"), Some("t2"));
+        assert_eq!(find("main", "t3"), None, "another chat's active tab is ignored");
+        assert_eq!(find("main", "t4"), None, "an unowned tab is ignored");
+        assert_eq!(find("main", "missing"), None);
+        assert_eq!(find("c1", "t3"), Some("t3"));
+    }
+
+    #[test]
+    fn restart_start_dir_uses_an_existing_local_directory_only() {
+        let tmp = core::settings::test_support::TempDir::new();
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        let host = local_host().to_string();
+        let local = |host: String| Cwd { host, path: tmp.path().display().to_string() };
+        assert_eq!(restart_start_dir(Some(&local(host.clone()))), Some(tmp.path().to_path_buf()));
+        assert_eq!(restart_start_dir(Some(&local("localhost".into()))), Some(tmp.path().to_path_buf()));
+        assert_eq!(restart_start_dir(Some(&local(String::new()))), Some(tmp.path().to_path_buf()));
+        assert_eq!(restart_start_dir(Some(&local("remote-box".into()))), None, "a remote cwd stays out");
+        assert_eq!(restart_start_dir(Some(&Cwd { host, path: tmp.path().join("gone").display().to_string() })), None);
+        assert_eq!(restart_start_dir(None), None);
+    }
+
+    #[test]
     fn effective_limit_for_sides_uses_the_smaller_of_configured_and_learned() {
         let chat = Chat::new("main").unwrap();
-        let settings = |context_limit| LlmSettings {
-            chat_url: String::new(),
+        let settings = |url: &str, context_limit| LlmSettings {
+            chat_url: url.into(),
             api_key: String::new(),
             model: "model".into(),
             headers: Vec::new(),
@@ -2969,12 +3081,13 @@ mod tests {
             context_limit,
             extra: None,
         };
-        assert_eq!(effective_limit_for(&chat, &settings(None)), None);
-        assert_eq!(effective_limit_for(&chat, &settings(Some(100_000))), Some(100_000));
-        chat.conversation.learned_limits().lock().unwrap().insert(settings(None).model.clone(), 4_000);
-        assert_eq!(effective_limit_for(&chat, &settings(None)), Some(4_000));
-        assert_eq!(effective_limit_for(&chat, &settings(Some(100_000))), Some(4_000));
-        assert_eq!(effective_limit_for(&chat, &settings(Some(2_000))), Some(2_000));
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", None)), None);
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", Some(100_000))), Some(100_000));
+        chat.conversation.learned_limits().lock().unwrap().insert(agent_loop::model_key("https://a.test", "model"), 4_000);
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", None)), Some(4_000));
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", Some(100_000))), Some(4_000));
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", Some(2_000))), Some(2_000));
+        assert_eq!(effective_limit_for(&chat, &settings("https://b.test", None)), None, "another endpoint has no learned limit");
     }
 
     #[test]
@@ -3046,10 +3159,18 @@ mod tests {
         assert!(!saved.contains(HEADER), "a resolved header secret must not reach the fork file");
         assert!(saved.contains("[REDACTED]"));
 
+        // The same best-effort redactor scrubs OS notification text, with or without a configured model.
+        let body = format!("run {KEY} with {HEADER} and API_KEY=sk-0123456789abcdef0123456789abcdef");
+        let redacted = redact_notification_text_with(Some(&service), "ses_00000000000000000000000000000000", &body);
+        assert!(!redacted.contains(KEY) && !redacted.contains(HEADER));
+        assert!(redacted.contains("[REDACTED:api_key]"));
+
         // No model configured: the fallback redactor still applies credential-shaped patterns.
         let no_model = SettingsService::new(&tmp.path().join("empty"), Arc::new(Secrets::new(Box::new(MemoryStore::default()))));
         assert!(fork_redactor(Some(&no_model), "ses_00000000000000000000000000000000")
             .redact("API_KEY=sk-0123456789abcdef0123456789abcdef")
+            .contains("[REDACTED:api_key]"));
+        assert!(redact_notification_text_with(Some(&no_model), "", "API_KEY=sk-0123456789abcdef0123456789abcdef")
             .contains("[REDACTED:api_key]"));
     }
 

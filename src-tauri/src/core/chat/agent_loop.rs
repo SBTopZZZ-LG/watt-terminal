@@ -81,15 +81,25 @@ const DECLINED_GUIDANCE: &str =
 /// Said once, when a model turned out to refuse images and the retry without them worked.
 const NO_VISION_NOTICE: &str =
     "This model doesn't accept images, so they were left out of this reply. Switch to a vision model to use them.";
+/// Muted notice emitted after a second empty reply in one model call.
+const EMPTY_REPLY_NOTICE: &str = "The model returned an empty reply.";
 
-/// The models (by id) that refused images in a conversation. Shared by the conversation's agents, so each turn sees it.
+/// The key that identifies a model at one provider endpoint in `no_vision` and `learned_limits`. The unit separator
+/// cannot appear in ordinary URLs or model ids, so two endpoint/model pairs never collide.
+pub fn model_key(chat_url: &str, model: &str) -> String {
+    // The byte length disambiguates the endpoint even if a separator were present in the URL or model id.
+    format!("{}\u{1f}{chat_url}\u{1f}{model}", chat_url.len())
+}
+
+/// The models (by endpoint and model) that refused images in a conversation. Shared by the conversation's agents, so each
+/// turn sees it (see `model_key`).
 pub type NoVisionModels = Arc<Mutex<HashSet<String>>>;
 
 /// The calibration of a conversation's estimates, shared by its agents (see `Conversation::calibration`).
 pub type Calibration = Arc<Mutex<Calibrator>>;
 
-/// The context limits learned per model id from overflow errors, shared by a conversation's agents (see
-/// `Conversation::learned_limits`).
+/// The context limits learned per endpoint and model from overflow errors, shared by a conversation's agents (see
+/// `Conversation::learned_limits` and `model_key`).
 pub type LearnedLimits = Arc<Mutex<HashMap<String, u32>>>;
 
 /// The context usage last emitted for a conversation, shared by its agents (see `Conversation::last_usage`).
@@ -324,6 +334,8 @@ pub struct Conversation {
     /// The host tools the last accepted reply was offered (see `LlmAgent::with_offered_tools`). Reset by `reset`, `restore`
     /// and `adopt`, like the calibration: a loaded or new conversation starts with none, so it gets no note.
     offered_tools: OfferedTools,
+    /// The endpoint+model key of the last turn (see `observe_model`). Cleared by `reset`, `restore` and `adopt`.
+    model_key: Mutex<Option<String>>,
     /// Background compaction state and job, per conversation and shared by its turns (see `core/chat/compaction`).
     compaction: Arc<Compaction>,
 }
@@ -340,6 +352,7 @@ impl Conversation {
             learned_limits: Arc::new(Mutex::new(HashMap::new())),
             last_usage: Arc::new(Mutex::new(None)),
             offered_tools: Arc::new(Mutex::new(None)),
+            model_key: Mutex::new(None),
             compaction: Arc::new(Compaction::new()),
         })
     }
@@ -386,6 +399,20 @@ impl Conversation {
         self.compaction.clone()
     }
 
+    /// Records the endpoint+model key of the turn about to start. On the first turn it only stores the key; when the key
+    /// changes, the calibration and the offered-tools baseline belonged to the previous model, so both are reset. Returns
+    /// whether it reset. Called once per agent turn (lib.rs `agent_message`), never for side calls.
+    pub fn observe_model(&self, key: &str) -> bool {
+        let mut stored = lock_model_key(&self.model_key);
+        let reset = stored.as_deref().is_some_and(|old| old != key);
+        if reset {
+            *lock_calibration(&self.calibration) = Calibrator::default();
+            *lock_offered(&self.offered_tools) = None;
+        }
+        *stored = Some(key.to_string());
+        reset
+    }
+
     /// Called after a compaction summary replaces the older history: the estimates belonged to the old content, so the
     /// calibration and the last usage meter are cleared, while the model facts (learned limits, no-vision) stay.
     pub fn reset_after_compaction(&self) {
@@ -408,6 +435,7 @@ impl Conversation {
         *lock_calibration(&self.calibration) = Calibrator::default();
         *lock_usage(&self.last_usage) = None;
         *lock_offered(&self.offered_tools) = None;
+        *lock_model_key(&self.model_key) = None;
         *lock_string(&self.id) = id;
         self.compaction.abort();
         Ok(())
@@ -427,6 +455,7 @@ impl Conversation {
         // The last usage belongs to the content it was measured on. The caller sets the saved one (see `set_last_usage`).
         *lock_usage(&self.last_usage) = None;
         *lock_offered(&self.offered_tools) = None;
+        *lock_model_key(&self.model_key) = None;
         self.compaction.abort();
     }
 
@@ -442,6 +471,7 @@ impl Conversation {
         *lock_calibration(&self.calibration) = Calibrator::default();
         *lock_usage(&self.last_usage) = None;
         *lock_offered(&self.offered_tools) = None;
+        *lock_model_key(&self.model_key) = None;
         self.compaction.abort();
     }
 
@@ -461,6 +491,7 @@ impl Conversation {
             learned_limits: self.learned_limits.clone(),
             last_usage: self.last_usage.clone(),
             offered_tools: self.offered_tools.clone(),
+            model_key: Mutex::new(lock_model_key(&self.model_key).clone()),
             compaction: self.compaction.clone(),
         }
     }
@@ -512,6 +543,8 @@ pub struct LlmAgent {
     client: reqwest::Client,
     cfg: ProviderConfig,
     model: String,
+    /// Endpoint+model key for `no_vision` and `learned_limits` (see `model_key`).
+    model_key: String,
     max_tokens: Option<u32>,
     stream: bool,
     /// The selected variant's request overlay, sent with every model call (see `LlmSettings::extra`).
@@ -538,13 +571,13 @@ pub struct LlmAgent {
     limits: LimitsSettings,
     /// Where the images of attached messages are read from (see `with_attachments`). None: they are not sent.
     attachments: Option<AttachmentStore>,
-    /// The models that refused images, by id (see `with_no_vision`).
+    /// The endpoint+model keys that refused images (see `with_no_vision`, `model_key`).
     no_vision: NoVisionModels,
     /// The context limit of the model, from the settings (see `LlmSettings::context_limit`).
     context_limit: Option<u32>,
     /// The conversation's calibration (see `with_calibration`).
     calibration: Calibration,
-    /// The context limits learned from overflow errors, by model id (see `with_learned_limits`).
+    /// The context limits learned from overflow errors, by endpoint+model key (see `with_learned_limits`, `model_key`).
     learned_limits: LearnedLimits,
     /// The usage last emitted, shared with the conversation (see `with_last_usage`).
     last_usage: LastUsage,
@@ -575,10 +608,12 @@ impl LlmAgent {
         cancel: Arc<TurnCancel>,
     ) -> Self {
         let redactor = settings.redactor(conversation_id);
+        let model_key = model_key(&settings.chat_url, &settings.model);
         LlmAgent {
             client: client.clone(),
             cfg: settings.provider_config(conversation_id),
             model: settings.model,
+            model_key,
             max_tokens: settings.max_tokens,
             stream: settings.stream,
             extra: settings.extra,
@@ -785,18 +820,19 @@ impl LlmAgent {
     /// failure has already been shown to the user. Every request is fitted to the context limit first
     /// (see `fit`); one that does not fit is not sent, and the turn ends with its notice.
     ///
-    /// Two kinds of retry are possible, each at most once, and only before any text was streamed. An overflow (see
+    /// Three kinds of retry are possible, each at most once, and only before any text was streamed. An overflow (see
     /// `context::is_context_overflow`) is retried with a smaller limit (see `overflow_retry_limit`). A request with images
-    /// that the model refuses (see `rejects_images`) is sent once more with the images replaced by notes. An overflow is
+    /// that the model refuses (see `rejects_images`) is sent once more with the images replaced by notes. An empty reply
+    /// (no text, reasoning or tool calls) is sent once more unchanged, then noticed if it is still empty. An overflow is
     /// never taken for a refusal of images. The stored history is not changed. The retries are part of this one call: the
     /// caps count replies that ask for tools (see `charge`), so a failed attempt is never counted, and the reply that comes
     /// back is counted once, as any other reply.
     fn ask_model(&self, ctx: &AgentCtx<'_>, finished: Option<&str>, open: &[u64]) -> Asked {
         let system = self.system_text(ctx, finished);
         // A model that refused images earlier in this conversation is not asked again: its images are replaced at once.
-        let mut images = !lock_models(&self.no_vision).contains(&self.model);
+        let mut images = !lock_models(&self.no_vision).contains(&self.model_key);
         let mut limit = self.effective_limit();
-        let (mut overflow_retry, mut image_retry) = (true, true);
+        let (mut overflow_retry, mut image_retry, mut empty_retry) = (true, true, true);
         // Set when the images were refused: a reply to the retry is then remembered as refusing them, and is noticed.
         let mut image_refused = false;
         // The error of the request that asked for the image retry. It is what the user sees if that retry fails too.
@@ -822,11 +858,20 @@ impl LlmAgent {
             let (result, streamed) = self.send(ctx, request, &tools, open);
             match result {
                 Ok(reply) => {
+                    let empty = reply.text.is_empty() && reply.reasoning.is_empty() && reply.tool_calls.is_empty();
+                    if empty && empty_retry {
+                        empty_retry = false;
+                        continue;
+                    }
                     if image_refused {
-                        lock_models(&self.no_vision).insert(self.model.clone());
+                        lock_models(&self.no_vision).insert(self.model_key.clone());
                         let reply = self.finish_call(ctx, Ok(reply));
                         ctx.say(NO_VISION_NOTICE);
+                        if empty { ctx.emit(AgentEvent::Notice { text: EMPTY_REPLY_NOTICE.into() }); }
                         return asked(reply, offered, note);
+                    }
+                    if empty {
+                        ctx.emit(AgentEvent::Notice { text: EMPTY_REPLY_NOTICE.into() });
                     }
                     return asked(self.finish_call(ctx, Ok(reply)), offered, note);
                 }
@@ -839,7 +884,7 @@ impl LlmAgent {
                         return asked(self.finish_call(ctx, Err(e)), offered, note);
                     };
                     // `smaller` is below the limit this request was fitted to, which is the effective one, so it only lowers it.
-                    lock_learned(&self.learned_limits).insert(self.model.clone(), smaller);
+                    lock_learned(&self.learned_limits).insert(self.model_key.clone(), smaller);
                     limit = Some(smaller);
                 }
                 Err(e)
@@ -859,10 +904,10 @@ impl LlmAgent {
         }
     }
 
-    /// The context limit that applies now: the smaller of the configured one and the one learned for this model from an
-    /// overflow. Either may be unknown; None only when both are.
+    /// The context limit that applies now: the smaller of the configured one and the one learned for this endpoint and
+    /// model from an overflow. Either may be unknown; None only when both are.
     fn effective_limit(&self) -> Option<u32> {
-        let learned = lock_learned(&self.learned_limits).get(&self.model).copied();
+        let learned = lock_learned(&self.learned_limits).get(&self.model_key).copied();
         match (self.context_limit, learned) {
             (Some(configured), Some(learned)) => Some(configured.min(learned)),
             (configured, learned) => configured.or(learned),
@@ -2041,6 +2086,10 @@ fn lock_offered(m: &Mutex<Option<BTreeSet<String>>>) -> MutexGuard<'_, Option<BT
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_model_key(m: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2425,6 +2474,51 @@ mod tests {
         for note in [RELAUNCH_NOTE, RESTART_NOTE, SHELL_EXITED_NOTE, NEW_SHELL_NOTE] {
             assert!(!prompt::system_prompt_for("pwsh").contains(note), "{note}");
         }
+    }
+
+    #[test]
+    fn model_key_distinguishes_endpoints_and_models() {
+        assert_eq!(model_key("https://a.test/v1", "big"), "17\u{1f}https://a.test/v1\u{1f}big");
+        assert_ne!(model_key("https://a.test/v1", "big"), model_key("https://b.test/v1", "big"));
+        assert_ne!(model_key("https://a.test/v1", "big"), model_key("https://a.test/v1", "small"));
+        // URL/model separators like `:` or `/` cannot forge a collision.
+        assert_ne!(model_key("https://a.test", "b\u{1f}c"), model_key("https://a.test\u{1f}b", "c"));
+    }
+
+    #[test]
+    fn observe_model_resets_calibration_and_offered_tools_only_when_the_model_changes() {
+        let conversation = Conversation::new().unwrap();
+        let a = model_key("https://a.test/v1", "big");
+        let b = model_key("https://b.test/v1", "big");
+        assert!(!conversation.observe_model(&a), "the first turn only stores the key");
+        assert!(!conversation.observe_model(&a), "the same key does not reset");
+
+        lock_calibration(&conversation.calibration()).observe(1000, 500);
+        *lock_offered(&conversation.offered_tools()) = Some(BTreeSet::from(["run_command".to_string()]));
+        assert!(lock_calibration(&conversation.calibration()).observed());
+        assert!(lock_offered(&conversation.offered_tools()).is_some());
+
+        assert!(conversation.observe_model(&b), "a different endpoint+model resets");
+        assert_eq!(*lock_calibration(&conversation.calibration()), Calibrator::default());
+        assert!(lock_offered(&conversation.offered_tools()).is_none());
+        assert!(!conversation.observe_model(&b), "the new key is now stored");
+    }
+
+    #[test]
+    fn reset_restore_and_adopt_clear_the_observed_model() {
+        let conversation = Conversation::new().unwrap();
+        let key = model_key("https://a.test/v1", "big");
+        for change in 0..3 {
+            assert!(!conversation.observe_model(&key));
+            match change {
+                0 => conversation.reset().unwrap(),
+                1 => conversation.restore(conversation.id(), History::new(), Vec::new(), false),
+                _ => conversation.adopt(conversation.id(), History::new(), Vec::new()),
+            }
+            assert!(!conversation.observe_model(&key), "cleared by reset/restore/adopt, so the same key does not reset");
+        }
+        let carried = conversation.follow();
+        assert!(!carried.observe_model(&key), "follow carries the observed key");
     }
 
     #[test]

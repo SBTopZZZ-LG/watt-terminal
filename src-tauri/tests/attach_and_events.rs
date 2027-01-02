@@ -26,7 +26,7 @@ const ID: &str = "attach-test";
 /// Spawns with a sink whose receiver is dropped, so output is discarded (these tests do not render it).
 fn spawn_session(home: &std::path::Path) -> io::Result<Session> {
     let (tx, _rx) = mpsc::channel::<Vec<u8>>();
-    let cfg = SpawnConfig { rows: 24, cols: 80, real_zdotdir: Some(home.to_path_buf()), histfile: None };
+    let cfg = SpawnConfig { rows: 24, cols: 80, real_zdotdir: Some(home.to_path_buf()), histfile: None, start_dir: None };
     Session::spawn(ID, cfg, Box::new(ChanSink(tx)))
 }
 

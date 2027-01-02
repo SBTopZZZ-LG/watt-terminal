@@ -335,7 +335,8 @@ pub enum AgentEvent {
         level: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         location: Option<String>,
-        /// The terminal the command runs in, when the chat has two or more (see `AgentTools::terminal_id`). Left out otherwise.
+        /// The terminal the command runs in (see `AgentTools::approval_terminal`). Absent only when the call has no
+        /// terminal (for example, a chat with no terminal or a fake without one).
         #[serde(skip_serializing_if = "Option::is_none")]
         terminal: Option<String>,
     },
@@ -856,7 +857,7 @@ impl<'a> AgentCtx<'a> {
                 reason: Some(reason.code()),
                 level: top.key,
                 location: top.location.clone(),
-                terminal: self.tools.terminal_id(),
+                terminal: self.tools.approval_terminal(),
             })
         });
         if !approved {
@@ -1028,7 +1029,7 @@ impl<'a> AgentCtx<'a> {
                         reason: Some(reason.code()),
                         level: top.key,
                         location: top.location.clone(),
-                        terminal: self.tools.terminal_id(),
+                        terminal: self.tools.approval_terminal(),
                     })
                 });
                 if !approved {
@@ -1120,7 +1121,7 @@ impl<'a> AgentCtx<'a> {
                         reason: Some(reason.code()),
                         level: top.key,
                         location: top.location.clone(),
-                        terminal: self.tools.terminal_id(),
+                        terminal: self.tools.approval_terminal(),
                     })
                 });
                 if !approved {
@@ -1282,7 +1283,7 @@ impl<'a> AgentCtx<'a> {
                         reason: Some(reason.code()),
                         level: top.key,
                         location: top.location.clone(),
-                        terminal: self.tools.terminal_id(),
+                        terminal: self.tools.approval_terminal(),
                     })
                 });
                 if !approved {

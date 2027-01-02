@@ -51,6 +51,9 @@ pub struct SpawnConfig {
     /// Dev only: a file to use as the history file instead of the real one (zsh HISTFILE, PSReadLine HistorySavePath; the
     /// Tauri layer sets this from WATT_HISTFILE). None keeps the user's own history file.
     pub histfile: Option<PathBuf>,
+    /// The initial working directory for the shell (used when restarting a local shell in its old cwd). None: the shell's
+    /// default directory.
+    pub start_dir: Option<PathBuf>,
 }
 
 /// Stable code at the start of the error `run_command` returns when the user has typed text on the prompt. The
@@ -184,13 +187,16 @@ impl Session {
         let shim_dir = shim::dir_for(id);
         shim::write_to(&shim_dir)?;
 
-        let cmd = match shell_command(&shim_dir, &nonce, &cfg) {
+        let mut cmd = match shell_command(&shim_dir, &nonce, &cfg) {
             Ok(cmd) => cmd,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&shim_dir);
                 return Err(e);
             }
         };
+        if let Some(dir) = &cfg.start_dir {
+            cmd.cwd(dir);
+        }
         let pair = native_pty_system().openpty(PtySize { rows: cfg.rows, cols: cfg.cols, pixel_width: 0, pixel_height: 0 }).map_err(to_io)?;
         let child = pair.slave.spawn_command(cmd).map_err(to_io)?;
         // The parent must drop the slave, or EOF is never seen on the master.
