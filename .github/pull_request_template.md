@@ -57,6 +57,7 @@ Fill each field with concrete, verified facts. Use `None` only when true, and `N
 - **Built-in skill:** <!-- Update `src-tauri/src/core/skills/builtin/*.md` and/or the `state.rs` allowlist for relevant UI labels, settings, shortcuts, tabs/chats, tools, approval/context behavior, limitations or agent-visible state. Name files, or explain why not needed. `src/lib/builtinSkill.test.ts` guards curly-quoted labels. -->
 - **README:** <!-- What changed, or why no update is needed. -->
 - **Screenshot:** <!-- Refresh `assets/screenshot.png` when the main UI changes; otherwise explain why not. -->
+- **Mock mode:** <!-- Required for any new feature or fix that touches the UI at all: update scripts/mock (scenarios, provider, README catalog, tests) and say what changed. If there are no mock updates, give a strong justification why the UI change cannot be exercised by mock mode or needs no scripted coverage. -->
 - **Notes / verification:**
 
 ## Versioning
@@ -88,5 +89,6 @@ Pick one and justify it. Versions stay 0.x unless intentionally leaving 0.x. `pa
 - [ ] Description matches the final diff: no stale claims, placeholders or unresolved assumptions
 - [ ] Dependency changes and reported vulnerabilities documented, with next actions
 - [ ] Built-in skill, docs/screenshot and version decisions justified
+- [ ] Mock mode updated for UI-affecting changes (or a strong justification given)
 - [ ] Test evidence is real; manual and unverified/skipped items are explicit
 - [ ] Required CI checks green and all review threads resolved

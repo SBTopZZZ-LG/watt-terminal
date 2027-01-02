@@ -58,12 +58,13 @@ Watt is a terminal for macOS and Windows 11 where the user and an AI agent share
 - Fill `.github/pull_request_template.md` with concrete, verified facts — no placeholders or assumptions — and update the description after every review round so it matches the final diff.
 - If a PR adds, renames or removes a check that runs on PRs, update the `main` ruleset's required status checks as needed (old → new) and record it in the PR template's CI section; release-only jobs must not be required PR checks.
 - `ci/ci-skip-paths.txt` contains exact paths or directory prefixes (`/` suffix) whose changes can skip expensive CI steps. Only add paths that cannot affect the app, builds, tests, CI or releases. Unlisted paths and policy/selector/workflow changes run full checks; untagged releases never bypass them. Test with `node --test scripts/ci-scope.check.mjs`, and document any allowlist changes in the PR template.
-- Make the explicit decisions the template asks for: built-in skill updates, README/`assets/screenshot.png`, version bump, code consistency, caveats, and what was manually checked vs still unverified.
+- Make the explicit decisions the template asks for: built-in skill updates, mock mode updates (`scripts/mock` is required for any feature or fix that touches the UI at all unless strongly justified), README/`assets/screenshot.png`, version bump, code consistency, caveats, and what was manually checked vs still unverified.
 - Wait for review, address comments, and merge only when checks are green and the description is accurate. The CI release still runs from the version bump after merge.
 
 ## Working practices
 
 - Read the neighbouring code and reuse its helpers first. Add tests next to what you change. Change an existing assertion only when the behaviour change is intended, and say which one and why. A feature or fix that changes UI labels, settings, shortcuts, tabs/chats behaviour or the agent's context must update `core/skills/builtin/*.md` and the `state` allowlist (`state.rs`); `src/lib/builtinSkill.test.ts` checks quoted labels against `src/`.
+- A feature or fix that touches the UI at all updates `scripts/mock` (provider scenarios, README catalog and tests) so it can be exercised in mock mode, unless strongly justified in the PR template.
 - Hooks run on every render, before any early `return` and never inside a condition, loop or `&&`/`?:` branch. `src/lib/hooksOrder.test.ts` checks all of `src/` for this (a hook after an early return crashed the UI in InputBar).
 - Verify with real command output. Report what passed, failed, was skipped and remains unverified; never claim a check passed without running it.
 - Keep changes scoped: no drive-by refactors, no new dependency without a reason, no loosening a check to get green.
