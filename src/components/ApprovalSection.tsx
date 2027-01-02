@@ -202,7 +202,7 @@ export function ApprovalSection(p: ApprovalSectionProps) {
         <p className="settings-warn" id={`${uid}-nested-note`}>
           Off by default. Remote aliases, PATH and users differ from this machine, so by default allow rules ask in SSH and
           nested shells, and bypass applies only in the shell where you switched it on. With this on they follow your local
-          rules there: allow rules run without asking and bypass applies everywhere. Deny rules and the hard gate still apply,
+          rules there: allow rules run without asking and bypass stays on across the shells of that terminal. Deny rules and the hard gate still apply,
           except while bypass is on. Applies when you save approvals.
         </p>
 
