@@ -23,6 +23,14 @@ function estimate(input) {
 }
 
 const SUMMARY_TEXT = 'Mock compacted summary: earlier messages were summarised for testing.';
+// Watt sends a flattened transcript inside one user message. Only real user lines
+// script compaction; assistant help text and tool output mention the same markers.
+function compactionMarkers(messages) {
+  return messages.filter(m => m.role === 'user').map(userText).map(text => {
+    const lines = text.split(/\r?\n/).filter(line => /^User:\s?/.test(line)).map(line => line.replace(/^User:\s?/, ''));
+    return lines.length ? lines.join('\n') : text;
+  }).join('\n');
+}
 function isSummarizer(request) {
   const tools = request?.tools;
   if (tools && (!Array.isArray(tools) || tools.length > 0)) return false;
@@ -44,7 +52,7 @@ const todos = [
 export function scenario(request, { compactDelayMs = 8000 } = {}) {
   const messages = Array.isArray(request.messages) ? request.messages : [];
   if (isSummarizer(request)) {
-    const conversation = messages.map(userText).join('\n');
+    const conversation = compactionMarkers(messages);
     if (conversation.includes('mock:compact-fail')) return { fault: 'http-500' };
     if (conversation.includes('mock:compact-slow')) return { text: SUMMARY_TEXT, wait: compactDelayMs };
     return { text: SUMMARY_TEXT };
@@ -91,7 +99,7 @@ export function scenario(request, { compactDelayMs = 8000 } = {}) {
   if (name === 'empty') return { text: '' };
   if (name === 'empty-once') return { text: '', retry: 'Mock reply after one empty reply.' };
   if (name === 'long') return { text: Array.from({ length: 100 }, (_, i) => `Paragraph ${i + 1}: mock output for scrolling and layout.`).join('\n\n'), delay: 5 };
-  return { text: 'Mock scenarios: mock:stream, mock:slow, mock:question, mock:approval, mock:todo, mock:terminal, mock:invalid, mock:vision, mock:timeout, mock:disconnect, mock:malformed, mock:stream-error, mock:http-400, mock:http-429, mock:http-500, mock:usage N, mock:empty, mock:empty-once, mock:long. Put mock:compact-fail or mock:compact-slow in conversation text to script compaction. Call any tool with mock:tool NAME {"argument":"value"}.' };
+  return { text: 'Mock scenarios: mock:stream, mock:slow, mock:question, mock:approval, mock:todo, mock:terminal, mock:invalid, mock:vision, mock:timeout, mock:disconnect, mock:malformed, mock:stream-error, mock:http-400, mock:http-429, mock:http-500, mock:usage N, mock:empty, mock:empty-once, mock:long. Put mock:compact-fail or mock:compact-slow in a user message to script compaction. Call any tool with mock:tool NAME {"argument":"value"}.' };
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));

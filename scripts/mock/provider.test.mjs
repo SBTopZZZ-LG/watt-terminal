@@ -19,6 +19,24 @@ const summarize = (text, extra = {}) => ({
   stream: false,
   ...extra,
 });
+const summarizeWithHelp = text => ({
+  messages: [
+    ...summarize(text).messages,
+    { role: 'assistant', content: scenario(request('mock:help')).text },
+  ],
+  stream: false,
+});
+const summarizeFlattened = userMarker => ({
+  messages: [
+    { role: 'system', content: 'You summarize conversations for context compaction. Reply with a concise summary only.' },
+    { role: 'user', content: [
+      `User: ${userMarker}`,
+      `Assistant: ${scenario(request('mock:help')).text}`,
+      'Tool get_screen: terminal output',
+    ].join('\n') },
+  ],
+  stream: false,
+});
 
 test('script advances using this turn’s tool results, independently of earlier turns', () => {
   const messages = [{ role: 'user', content: 'mock:question' }, { role: 'tool', content: 'old' }, { role: 'user', content: 'mock:todo' }];
@@ -144,6 +162,59 @@ test('mock:compact-slow delays the summarizer by compactDelayMs', async () => {
     slow.closeAllConnections();
     slow.close();
   }
+});
+
+test('summarizer markers come from user messages only, with fail before slow', () => {
+  assert.match(scenario(request('mock:help')).text, /in a user message/);
+  assert.deepEqual(scenario(summarizeWithHelp('ordinary message')), { text: 'Mock compacted summary: earlier messages were summarised for testing.' });
+  assert.deepEqual(scenario(summarizeWithHelp('mock:compact-slow'), { compactDelayMs: 30 }), { text: 'Mock compacted summary: earlier messages were summarised for testing.', wait: 30 });
+  assert.deepEqual(scenario(summarizeWithHelp('mock:compact-fail')), { fault: 'http-500' });
+});
+
+test('mock:compact-slow in a user message still works when help text mentions compact-fail', async () => {
+  const slow = createProvider({ compactDelayMs: 30 });
+  await new Promise(resolve => slow.listen(0, '127.0.0.1', resolve));
+  try {
+    const slowUrl = `http://127.0.0.1:${slow.address().port}/v1/chat/completions`;
+    const started = Date.now();
+    const response = await fetch(slowUrl, { method: 'POST', body: JSON.stringify(summarizeWithHelp('mock:compact-slow')) });
+    assert.equal(response.status, 200);
+    assert.ok(Date.now() - started >= 20);
+    assert.match((await response.json()).choices[0].message.content, /Mock compacted summary/);
+  } finally {
+    slow.closeAllConnections();
+    slow.close();
+  }
+});
+
+test('mock:compact-fail in a user message returns 500 even when assistant text mentions compact-slow', async () => {
+  const failure = await post(summarizeWithHelp('mock:compact-fail'));
+  assert.equal(failure.status, 500);
+  assert.match((await failure.json()).error.message, /http-500/);
+});
+
+test('flattened transcript reads only User: lines so mock:compact-slow ignores help text in the same message', async () => {
+  const slow = createProvider({ compactDelayMs: 30 });
+  await new Promise(resolve => slow.listen(0, '127.0.0.1', resolve));
+  try {
+    const slowUrl = `http://127.0.0.1:${slow.address().port}/v1/chat/completions`;
+    const started = Date.now();
+    const response = await fetch(slowUrl, { method: 'POST', body: JSON.stringify(summarizeFlattened('mock:compact-slow')) });
+    assert.equal(response.status, 200);
+    assert.ok(Date.now() - started >= 20);
+    assert.match((await response.json()).choices[0].message.content, /Mock compacted summary/);
+    assert.deepEqual(scenario(summarizeFlattened('mock:compact-slow'), { compactDelayMs: 30 }), { text: 'Mock compacted summary: earlier messages were summarised for testing.', wait: 30 });
+  } finally {
+    slow.closeAllConnections();
+    slow.close();
+  }
+});
+
+test('flattened transcript with User: mock:compact-fail returns 500 despite compact-slow in assistant help text', async () => {
+  const failure = await post(summarizeFlattened('mock:compact-fail'));
+  assert.equal(failure.status, 500);
+  assert.match((await failure.json()).error.message, /http-500/);
+  assert.deepEqual(scenario(summarizeFlattened('mock:compact-fail')), { fault: 'http-500' });
 });
 
 test('mock:empty-once answers the identical retry while mock:empty stays empty', async () => {
