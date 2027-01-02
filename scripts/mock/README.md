@@ -20,6 +20,11 @@ The terminal is real: the mock workspace is created but **not selected automatic
 | `mock:malformed` | Invalid provider response |
 | `mock:stream-error` | Partial output followed by provider error |
 | `mock:http-400`, `mock:http-429`, `mock:http-500` | HTTP provider failures |
-| `mock:empty`, `mock:long` | Empty reply and long scrolling response |
+| `mock:usage N` | Report N prompt tokens (positive integer) to drive the context meter and auto-compaction threshold |
+| `mock:empty` | Empty reply; the app retries once, then shows the muted empty-reply notice |
+| `mock:empty-once` | First reply empty, normal reply on the identical retry (no empty-reply notice) |
+| `mock:long` | Long scrolling response |
+
+Replies report prompt usage estimated from request size (all message text, tool call arguments and tools, chars/4) unless `mock:usage N` overrides it, so with a context limit set in Settings the meter fills and automatic compaction can trigger. Summarizer requests get a scripted compacted summary. Put `mock:compact-slow` in a user message (before triggering compaction; it must be present in the conversation text) to make the summarizer wait 8 seconds and watch the compaction loader/wait, or `mock:compact-fail` to get an HTTP 500 and the failure card + Retry compaction. Typing either marker in any user message works.
 
 Scenarios use the last user message and advance from tool results in that turn. Responses pass through Watt's real HTTP, streaming, agent, approval, persistence and UI paths. Other UI actions—history, attachments, tab management, settings and slash commands—can be exercised normally. This catalog is a starting point, not complete coverage of every state or combination: shell, MCP, storage and OS failures require real conditions or separate fixtures. Provider tests run with `npm test` or `npx vitest run scripts/mock/provider.test.mjs`.

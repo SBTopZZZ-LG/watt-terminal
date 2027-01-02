@@ -11,6 +11,14 @@ beforeAll(async () => {
 afterAll(() => { server.closeAllConnections(); server.close(); });
 const request = (text, extra = {}) => ({ messages: [{ role: 'user', content: text }], stream: true, ...extra });
 const post = body => fetch(url, { method: 'POST', body: JSON.stringify(body) });
+const summarize = (text, extra = {}) => ({
+  messages: [
+    { role: 'system', content: 'You summarize conversations for context compaction. Reply with a concise summary only.' },
+    { role: 'user', content: text },
+  ],
+  stream: false,
+  ...extra,
+});
 
 test('script advances using this turn’s tool results, independently of earlier turns', () => {
   const messages = [{ role: 'user', content: 'mock:question' }, { role: 'tool', content: 'old' }, { role: 'user', content: 'mock:todo' }];
@@ -93,4 +101,56 @@ test('malformed and disconnected scenarios return failures followed by a healthy
   await assert.rejects(post(request('mock:disconnect')));
   const next = await post(request('mock:empty', { stream: false }));
   assert.equal((await next.json()).choices[0].message.content, '');
+});
+
+test('prompt usage grows with request size and mock:usage N overrides it in stream and non-stream', async () => {
+  const small = await (await post(request('hi', { stream: false }))).json();
+  const large = await (await post(request('x'.repeat(400), { stream: false }))).json();
+  assert.ok(large.usage.prompt_tokens > small.usage.prompt_tokens);
+  assert.equal(large.usage.completion_tokens, 25);
+  const forced = await (await post(request('mock:usage 4500', { stream: false }))).json();
+  assert.equal(forced.usage.prompt_tokens, 4500);
+  assert.match(forced.choices[0].message.content, /4500/);
+  const events = (await (await post(request('mock:usage 4500'))).text()).split('\n\n').filter(Boolean).map(line => line.slice(6));
+  assert.equal(events.pop(), '[DONE]');
+  assert.equal(JSON.parse(events.pop()).usage.prompt_tokens, 4500);
+  const bad = await (await post(request('mock:usage 0', { stream: false }))).json();
+  assert.match(bad.choices[0].message.content, /positive integer/);
+});
+
+test('summarizer requests ignore the mock scenario and return the scripted summary', async () => {
+  const completion = await (await post(summarize('mock:http-500'))).json();
+  assert.match(completion.choices[0].message.content, /Mock compacted summary/);
+});
+
+test('mock:compact-fail in the conversation makes the summarizer return HTTP 500', async () => {
+  const failure = await post(summarize('mock:compact-fail'));
+  assert.equal(failure.status, 500);
+  const body = await failure.json();
+  assert.equal(body.error.type, 'mock_error');
+  assert.match(body.error.message, /http-500/);
+});
+
+test('mock:compact-slow delays the summarizer by compactDelayMs', async () => {
+  const slow = createProvider({ compactDelayMs: 30 });
+  await new Promise(resolve => slow.listen(0, '127.0.0.1', resolve));
+  try {
+    const slowUrl = `http://127.0.0.1:${slow.address().port}/v1/chat/completions`;
+    const started = Date.now();
+    const completion = await (await fetch(slowUrl, { method: 'POST', body: JSON.stringify(summarize('mock:compact-slow')) })).json();
+    assert.ok(Date.now() - started >= 20);
+    assert.match(completion.choices[0].message.content, /Mock compacted summary/);
+  } finally {
+    slow.closeAllConnections();
+    slow.close();
+  }
+});
+
+test('mock:empty-once answers the identical retry while mock:empty stays empty', async () => {
+  const once = request('mock:empty-once', { stream: false });
+  assert.equal((await (await post(once)).json()).choices[0].message.content, '');
+  assert.match((await (await post(once)).json()).choices[0].message.content, /after one empty reply/);
+  const empty = request('mock:empty', { stream: false });
+  assert.equal((await (await post(empty)).json()).choices[0].message.content, '');
+  assert.equal((await (await post(empty)).json()).choices[0].message.content, '');
 });
