@@ -135,6 +135,7 @@ export type AgentEvent =
    * `reason` is why the call asks. `level` (0 is the local shell) and `location` (a nested shell's label) are always sent by the
    * backend, optional here for existing fixtures. `display` is the decoded input of a send_keys card (`echo hi⏎`), or for an
    * external tool (reason external_tool) its `server: tool`. Absent for the other cards.
+   * `terminal` is the id of the terminal the call runs in, always sent when the call has one (even in a single-terminal chat).
    */
   | { type: 'approval_request'; call_id: string; name: string; text: string; display?: string; reason?: ApprovalReasonCode; level?: number; location?: string; terminal?: string }
   /**

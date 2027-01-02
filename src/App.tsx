@@ -53,7 +53,7 @@ import { userAttachments } from './lib/attachments';
 import { defaultModelVision } from './lib/modelVision';
 import { createPatchSaver, devtoolsPatch, fontPatch, hideMarksPatch, newTabsVisiblePatch, notificationsPatch, panelPatch, queueModePatch, reconcileDevtools, reconcileFont, reconcileGroupBy, reconcileHideMarks, reconcileNewTabsVisible, reconcileNotifications, reconcilePanel, reconcileQueueMode, reconcileSuggestPrompts, reconcileThinkingMode, shouldRestoreLast, suggestPromptsPatch, thinkingModePatch } from './lib/uiState';
 import { DEFAULT_THINKING_MODE } from './lib/thinking';
-import { decideAttention } from './lib/attention';
+import { attentionText, decideAttention, withAttentionText } from './lib/attention';
 import type { AttentionEvent } from './lib/attention';
 import { onNotificationClick, sendAttention, watchWindowFocus } from './lib/attentionClient';
 import { acceptSuggestions, endsWithAgentText, shouldSuggest } from './lib/suggestions';
@@ -99,8 +99,7 @@ const uiSaver = createPatchSaver((patch: UiStatePatch) => {
 const cacheStorage = defaultSizeStorage();
 
 /**
- * The terminal an agent event is about: the one it names (`terminal`, sent when the chat has two or more), else the chat's
- * first terminal. Null when the chat has none.
+ * The terminal an agent event is about: the one it names (`terminal`), else the chat's first terminal. Null when the chat has none.
  */
 function agentTarget(ev: WireEvent, chat: string): TabController | null {
   if ('terminal' in ev && ev.terminal !== undefined) {
@@ -115,6 +114,11 @@ export default function App() {
   const [firstTab] = useState(() => tabs.ensure(SESSION_ID));
   const registry = useSyncExternalStore(tabs.subscribeStore, tabs.getSnapshot);
   const tab = (registry.activeId === null ? undefined : tabs.get(registry.activeId)) ?? firstTab;
+  // The active terminal's id, read by callbacks and effects that must follow the tab in front (bypass level, status).
+  const activeTabIdRef = useRef<string | undefined>(tab?.id);
+  useEffect(() => {
+    activeTabIdRef.current = tab?.id;
+  });
   const { input, integration, observer, cwd, levels, agentControl, restarting } = useTabState(tab);
   const effective = effectiveState(input);
   const route = routeFor(effective, input.foreground);
@@ -301,7 +305,7 @@ export default function App() {
   useEffect(() => {
     notificationsRef.current = notifications;
   });
-  const notifyAttention = (event: AttentionEvent) => {
+  const sendAttentionEvent = (event: AttentionEvent) => {
     const decision = decideAttention(event, {
       enabled: notificationsRef.current,
       focused: windowFocused.current,
@@ -310,6 +314,21 @@ export default function App() {
     if (decision !== null) {
       void sendAttention(decision);
     }
+  };
+  /**
+   * Redacts an attention body through the backend before it reaches the OS, then decides and sends the notification. The
+   * setting, focus and queue are read at send time (as before); a redaction failure keeps the original body.
+   */
+  const notifyAttention = (chat: string, event: AttentionEvent) => {
+    const text = attentionText(event);
+    if (text === null) {
+      sendAttentionEvent(event);
+      return;
+    }
+    api.redactNotificationText(chat, text).then(
+      (redacted) => sendAttentionEvent(withAttentionText(event, redacted)),
+      () => sendAttentionEvent(event),
+    );
   };
   /** True the first time a key is seen, so each question or approval is notified once. */
   const firstAttention = (key: string): boolean => {
@@ -423,11 +442,11 @@ export default function App() {
   }, []);
 
   /**
-   * Reads approve-all as the shell on top sees it. Only its two fields change: a levels event is not a full status read (see
-   * applyStatus, and the busy state it would reset).
+   * Reads approve-all as the shell on top of the active terminal sees it. Only its two fields change: a levels event is not a
+   * full status read (see applyStatus, and the busy state it would reset).
    */
   const refreshAutoState = useCallback((chat: string) => {
-    api.autoApproveState(chat).then(
+    api.autoApproveState(chat, activeTabIdRef.current).then(
       (s) => {
         // Only the shown chat's flags are set here: a read for a chat that is no longer shown is dropped.
         if (chatIdRef.current !== chat) {
@@ -439,6 +458,14 @@ export default function App() {
       () => undefined,
     );
   }, []);
+
+  // Switching terminal tabs changes which shell's bypass level the chip shows. A chat swap is not a tab change (see swapTo).
+  useEffect(() => {
+    if (swapping.current) {
+      return;
+    }
+    refreshAutoState(chatIdRef.current);
+  }, [tab.id, refreshAutoState]);
 
   /** Reads only the live conversation's id again. The busy state stays the transcript's own, so a send still in transit is not lost. */
   const syncConversationId = (chat: string): Promise<void> =>
@@ -860,7 +887,7 @@ export default function App() {
           commitQueue(unsteer(queueRef.current, ev.ids));
           return;
         case 'approval_request': {
-          // With two or more terminals the card names the one it runs on (the backend sends its id): the card shows its title.
+          // Every approval card names the terminal it runs on (the backend sends its id): the card shows its title.
           const terminal = ev.terminal === undefined ? null : tabs.agentLabel(ev.terminal);
           dispatchTranscript({ type: 'agent_event', event: ev, at: Date.now(), terminal: terminal ?? undefined });
           return;
@@ -923,11 +950,11 @@ export default function App() {
       if (ev.type === 'approval_request') {
         if (firstAttention(`approval:${ev.call_id}`)) {
           const shownInstead = showsDisplay(ev.name, ev.reason ?? null);
-          notifyAttention({ type: 'approval', text: shownInstead ? (ev.display ?? ev.text) : ev.text });
+          notifyAttention(chat, { type: 'approval', text: shownInstead ? (ev.display ?? ev.text) : ev.text });
         }
       } else if (ev.type === 'question_request') {
         if (firstAttention(`question:${ev.call_id}`)) {
-          notifyAttention({ type: 'question', text: ev.questions[0]?.question ?? '' });
+          notifyAttention(chat, { type: 'question', text: ev.questions[0]?.question ?? '' });
         }
       }
       const terminal = ev.type === 'approval_request' && ev.terminal !== undefined ? tabs.agentLabel(ev.terminal) : null;
@@ -2287,7 +2314,7 @@ export default function App() {
     }
     if (prev && !busy) {
       const last = transcript.items[transcript.items.length - 1];
-      notifyAttention({ type: 'turn_idle', lastText: last !== undefined && last.kind === 'agent' ? last.text : null });
+      notifyAttention(chatIdRef.current, { type: 'turn_idle', lastText: last !== undefined && last.kind === 'agent' ? last.text : null });
     }
   }, [busy]);
   // A question or an approval waiting for the user. Each card notifies once, keyed by its call id.
@@ -2299,7 +2326,7 @@ export default function App() {
     if (swapping.current || pendingQuestionItem === null || !firstAttention(`question:${pendingQuestionItem.callId}`)) {
       return;
     }
-    notifyAttention({ type: 'question', text: pendingQuestionItem.questions[0]?.question ?? '' });
+    notifyAttention(chatIdRef.current, { type: 'question', text: pendingQuestionItem.questions[0]?.question ?? '' });
   }, [pendingQuestionItem?.callId]);
   useEffect(() => {
     if (swapping.current || pendingApprovalItem === null || !firstAttention(`approval:${pendingApprovalItem.callId}`)) {
@@ -2307,7 +2334,7 @@ export default function App() {
     }
     const shownInstead = showsDisplay(pendingApprovalItem.name, pendingApprovalItem.reason);
     const text = shownInstead ? (pendingApprovalItem.display ?? pendingApprovalItem.text) : pendingApprovalItem.text;
-    notifyAttention({ type: 'approval', text });
+    notifyAttention(chatIdRef.current, { type: 'approval', text });
   }, [pendingApprovalItem?.callId]);
   // The swap is applied: the effects above have run for it, and skipped it. It ends here, so this one is declared after them.
   // A queue left by a turn that ended in the background is sent now, when the chat is idle (a swap sends nothing by itself).
@@ -2332,7 +2359,7 @@ export default function App() {
   const toggleAutoApprove = () => {
     const chat = chatIdRef.current;
     const next = !(autoApprove && !autoSuspended);
-    api.setAutoApprove(chat, next).then(() => {
+    api.setAutoApprove(chat, next, activeTabIdRef.current).then(() => {
       // The flag is the shown chat's: a chat switch made meanwhile keeps its own.
       if (chatIdRef.current === chat) {
         setAutoApprove(next);

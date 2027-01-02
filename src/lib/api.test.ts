@@ -297,10 +297,42 @@ describe('api tab and chat commands', () => {
 });
 
 describe('api.getStatus', () => {
+  beforeEach(() => invoke.mockClear());
+
   it('sends the chat id, and the terminal id when one is given', () => {
     void api.getStatus('main', 't2');
     expect(invoke).toHaveBeenLastCalledWith('get_status', { chatId: 'main', sessionId: 't2' });
     void api.getStatus('main');
     expect(invoke).toHaveBeenLastCalledWith('get_status', { chatId: 'main', sessionId: null });
+  });
+});
+
+describe('api bypass commands', () => {
+  beforeEach(() => invoke.mockClear());
+
+  it('setAutoApprove carries the active terminal id when given, and omits it otherwise', () => {
+    void api.setAutoApprove('main', true, 't2');
+    expect(invoke).toHaveBeenLastCalledWith('set_auto_approve', { chatId: 'main', on: true, sessionId: 't2' });
+    void api.setAutoApprove('main', false);
+    expect(invoke).toHaveBeenLastCalledWith('set_auto_approve', { chatId: 'main', on: false });
+  });
+
+  it('autoApproveState carries the active terminal id when given, and omits it otherwise', () => {
+    void api.autoApproveState('main', 't2');
+    expect(invoke).toHaveBeenLastCalledWith('auto_approve_state', { chatId: 'main', sessionId: 't2' });
+    void api.autoApproveState('main');
+    expect(invoke).toHaveBeenLastCalledWith('auto_approve_state', { chatId: 'main' });
+  });
+});
+
+describe('api.redactNotificationText', () => {
+  beforeEach(() => invoke.mockClear());
+
+  it('asks the backend to redact a notification body for the chat', () => {
+    void api.redactNotificationText('c2', 'API_KEY=sk-0123456789abcdef0123456789abcdef');
+    expect(invoke).toHaveBeenLastCalledWith('redact_notification_text', {
+      chatId: 'c2',
+      text: 'API_KEY=sk-0123456789abcdef0123456789abcdef',
+    });
   });
 });

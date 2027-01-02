@@ -567,7 +567,7 @@ function Entry({ item, onApprove, onAnswerQuestions, onRetryCompaction }: { item
       return <ToolRow item={item} />;
     case 'approval': {
       const why = askedBecause(item.reason);
-      // The terminal it runs on (when the chat has two or more), then the nested shell it is for.
+      // The terminal it runs on, then the nested shell it is for.
       const where = [item.terminal, item.location].filter((w): w is string => w !== undefined && w !== null);
       return (
         <div className={`approval approval-${item.state}`}>

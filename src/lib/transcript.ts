@@ -50,7 +50,7 @@ export type TranscriptItem =
    * `reason` is why the card asks. `location` is the nested shell the command is for (its label), or null on the local shell.
    * `display` is the decoded input of a send_keys card (null for the others, and for a card from an older backend).
    * `expiresAt` is when the countdown runs out (Unix ms); absent for a card from an older session.
-   * `terminal` is the title of the terminal the call runs on, when the chat has two or more (absent otherwise).
+   * `terminal` is the title of the terminal the call runs on (absent only when the event names no terminal).
    */
   | { id: number; kind: 'approval'; callId: string; name: string; text: string; display: string | null; state: ApprovalState; approve: boolean | null; reason: ApprovalReasonCode | null; location: string | null; expiresAt?: number; terminal?: string }
   /**

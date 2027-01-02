@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ATTENTION_BODY_MAX, clip, decideAttention } from './attention';
+import { ATTENTION_BODY_MAX, attentionText, clip, decideAttention, withAttentionText } from './attention';
 import type { AttentionContext, AttentionEvent } from './attention';
 
 const AWAY: AttentionContext = { enabled: true, focused: false, queueLength: 0 };
@@ -71,6 +71,23 @@ describe('decideAttention: a question or an approval', () => {
   it('falls back to a short line when the text is empty', () => {
     expect(decideAttention({ type: 'question', text: '' }, AWAY)?.body).toBe('Open Watt to answer.');
     expect(decideAttention({ type: 'approval', text: '\n' }, AWAY)?.body).toBe('Open Watt to review the command.');
+  });
+});
+
+describe('attention redaction helpers', () => {
+  it('reads the text field of a question or approval, and lastText of a finished turn', () => {
+    expect(attentionText(QUESTION)).toBe('Which branch?');
+    expect(attentionText(APPROVAL)).toBe('rm -rf build');
+    expect(attentionText(IDLE)).toBe('All done.');
+    expect(attentionText({ type: 'turn_idle', lastText: null })).toBeNull();
+    expect(attentionText({ type: 'question', text: '' })).toBeNull();
+  });
+
+  it('replaces only the event’s own text field, preserving the rest', () => {
+    expect(withAttentionText(QUESTION, '[REDACTED]')).toEqual({ type: 'question', text: '[REDACTED]' });
+    expect(withAttentionText(APPROVAL, '[REDACTED]')).toEqual({ type: 'approval', text: '[REDACTED]' });
+    expect(withAttentionText(IDLE, '[REDACTED]')).toEqual({ type: 'turn_idle', lastText: '[REDACTED]' });
+    expect(decideAttention(withAttentionText(APPROVAL, '[REDACTED]'), AWAY)?.body).toBe('[REDACTED]');
   });
 });
 

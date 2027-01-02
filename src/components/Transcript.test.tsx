@@ -116,6 +116,15 @@ describe('Transcript: tool groups', () => {
   });
 });
 
+describe('Transcript: approval terminal label', () => {
+  it('names the terminal on the card, even for a single-terminal chat', () => {
+    const html = render([
+      { type: 'agent_event', event: { type: 'approval_request', call_id: 'c1', name: 'run_command', text: 'ls', terminal: 'main' }, terminal: 'Terminal 1' },
+    ]);
+    expect(html).toContain('class="approval-location">on Terminal 1<');
+  });
+});
+
 describe('Transcript: approval countdown', () => {
   it('a pending card shows the countdown line when it has an expiry', () => {
     const html = render([

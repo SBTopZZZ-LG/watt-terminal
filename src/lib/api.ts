@@ -141,8 +141,9 @@ export const api = {
   approveTool(chatId: string, callId: string, approve: boolean) {
     return invoke<void>('approve_tool', { chatId, callId, approve });
   },
-  setAutoApprove(chatId: string, on: boolean) {
-    return invoke<void>('set_auto_approve', { chatId, on });
+  /** Turns approve-all on or off for the shell on top of the active terminal (default terminal when `sessionId` is omitted). */
+  setAutoApprove(chatId: string, on: boolean, sessionId?: string) {
+    return invoke<void>('set_auto_approve', { chatId, on, ...(sessionId === undefined ? {} : { sessionId }) });
   },
   /**
    * Answers the agent's request to integrate the shell (its `asking` event). `accept` runs the integration; anything else
@@ -158,9 +159,13 @@ export const api = {
   answerQuestions(chatId: string, callId: string, answers: QuestionAnswerInput[]) {
     return invoke<void>('answer_questions', { chatId, callId, answers });
   },
-  /** Approve-all as the shell on top sees it. Read again after a levels event or a toggle. */
-  autoApproveState(chatId: string) {
-    return invoke<AutoApproveState>('auto_approve_state', { chatId });
+  /** Approve-all as the shell on top of `sessionId` (or the default terminal) sees it. Read again after a levels event or a toggle. */
+  autoApproveState(chatId: string, sessionId?: string) {
+    return invoke<AutoApproveState>('auto_approve_state', { chatId, ...(sessionId === undefined ? {} : { sessionId }) });
+  },
+  /** Best-effort redaction of text shown outside the app (OS notification bodies), using the active model's known secrets plus patterns. */
+  redactNotificationText(chatId: string, text: string) {
+    return invoke<string>('redact_notification_text', { chatId, text });
   },
   /**
    * Integrates the shell in the foreground (ssh, a nested shell, su, a container exec) as a new level. Slow: it waits for the
