@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use watt_terminal_lib::core::agent::{self, AgentCtx, AgentEvent, ApprovalGate, Steer, SteerItem, SteerMode, TurnRules, UserMessage};
+use watt_terminal_lib::core::agent::{self, AgentCtx, AgentEvent, ApprovalGate, AutoScope, Steer, SteerItem, SteerMode, TurnRules, UserMessage};
 use watt_terminal_lib::core::chat::agent_loop::{agent_record_note, model_key, Conversation, LlmAgent, LlmSettings};
 use watt_terminal_lib::core::chat::attachments::{Attachment, Resolver};
 use watt_terminal_lib::core::chat::compaction::{self, Phase, Spawner};
@@ -267,7 +267,7 @@ fn steering(id: u64, text: &str) -> SteerItem {
 /// An auto-approving gate: `run_command` runs without a card.
 fn auto_gate() -> ApprovalGate {
     let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-    gate.set_auto_approve(true, 0);
+    gate.set_auto_approve(true, AutoScope::shell(0));
     gate
 }
 
@@ -731,7 +731,7 @@ fn waits_do_not_count_against_the_command_limit() {
     let conv = Conversation::new().unwrap();
     let tools = FakeTools::default();
     let gate = no_gate();
-    gate.set_auto_approve(true, 0);
+    gate.set_auto_approve(true, AutoScope::shell(0));
     let mut agent = agent_for(&settings(&provider.url, false), &conv, Arc::new(TurnCancel::new()));
     turn(&mut agent, &tools, &gate, "run and wait");
 
@@ -1265,7 +1265,7 @@ fn the_command_past_the_per_turn_cap_gets_the_limit_error() {
     let conv = Conversation::new().unwrap();
     let tools = FakeTools::default();
     let gate = no_gate();
-    gate.set_auto_approve(true, 0);
+    gate.set_auto_approve(true, AutoScope::shell(0));
     let mut agent = agent_for(&settings(&provider.url, false), &conv, Arc::new(TurnCancel::new()));
     turn(&mut agent, &tools, &gate, "run too many things");
 
@@ -1671,7 +1671,7 @@ fn the_saved_commands_cap_is_used() {
     let conv = Conversation::new().unwrap();
     let tools = FakeTools::default();
     let gate = no_gate();
-    gate.set_auto_approve(true, 0);
+    gate.set_auto_approve(true, AutoScope::shell(0));
     let limits = LimitsSettings { max_commands_per_turn: 4, ..LimitsSettings::default() };
     let mut agent = agent_for(&settings(&provider.url, false), &conv, Arc::new(TurnCancel::new())).with_limits(limits);
     turn(&mut agent, &tools, &gate, "run six things");
@@ -1747,7 +1747,7 @@ fn the_key_never_reaches_events_or_history() {
     // The command's output contains the key, as if a program printed it.
     let tools = FakeTools { command_output: Some(format!("token is {KEY} end\n")), ..Default::default() };
     let gate = no_gate();
-    gate.set_auto_approve(true, 0);
+    gate.set_auto_approve(true, AutoScope::shell(0));
     let mut agent = agent_for(&settings(&provider.url, false), &conv, Arc::new(TurnCancel::new()));
 
     let mut all_events = Vec::new();
@@ -3406,6 +3406,7 @@ fn a_nested_shell_is_not_described_twice() {
         user: Some("u".into()),
         host: Some("box".into()),
         sh: Some("bash".into()),
+        ..TopLevel::default()
     };
     let tools = FakeTools { facts: Some(live_facts(InputState::Running)), top: nested, ..FakeTools::default() };
     turn(&mut agent, &tools, &no_gate(), "where am I");

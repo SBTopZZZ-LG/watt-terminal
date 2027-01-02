@@ -15,13 +15,14 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::core::agent::AutoScope;
 use crate::core::foreground::{self, Foreground, ForegroundKind};
 use crate::core::fs_tools::{Place, Scope};
 use crate::core::keys::KeyPlan;
 use crate::core::llm::TurnCancel;
 use crate::core::observer::{
-    CallStatus, InjectRefusal, InputState, IntegrationStatus, LevelKind, ObserverStatus, OpenAgentRecord, SHELL_EXITED_TEXT,
-    YieldSignals,
+    CallStatus, InjectRefusal, InputState, IntegrationStatus, LevelKind, LOCAL_KEY, ObserverStatus, OpenAgentRecord,
+    SHELL_EXITED_TEXT, YieldSignals,
 };
 use crate::core::record::{Cwd, Record, RecordSummary, RecordStatus, Source};
 use crate::core::session::{IntegrateOutcome, Session};
@@ -130,6 +131,8 @@ pub struct HistoryView {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopLevel {
     pub key: u64,
+    /// The approve-all scope of the terminal this level belongs to: its stable tab id and this shell's `key`.
+    pub approval: AutoScope,
     pub location: Option<String>,
     pub user: Option<String>,
     pub host: Option<String>,
@@ -592,6 +595,8 @@ impl Deref for SessionHandle<'_> {
 /// The tools over one live session. The agent makes one per turn; the budget (see `TurnBudget`) is per turn too.
 pub struct SessionTools<'a> {
     session: SessionHandle<'a>,
+    /// The owning terminal's stable approval tab id (0 for fakes and single-session tests).
+    approval_tab: u64,
     /// The continuation wait `run_command` uses. `WAITING_FOR_INPUT_AFTER` unless a test overrides it.
     input_wait: Duration,
     /// When set, `run_command` checks it while it waits and before it sends anything.
@@ -615,11 +620,18 @@ impl<'a> SessionTools<'a> {
     fn from_handle(session: SessionHandle<'a>, input_wait: Duration) -> Self {
         SessionTools {
             session,
+            approval_tab: 0,
             input_wait,
             cancel: None,
             budget: Arc::new(TurnBudget::new(LimitsSettings::default().max_wait())),
             typed_cleared: Cell::new(false),
         }
+    }
+
+    /// The owning terminal's stable approval tab id, so approve-all from another terminal tab is suspended here.
+    pub fn with_approval_tab(mut self, tab: u64) -> Self {
+        self.approval_tab = tab;
+        self
     }
 
     /// Like `new`, with the per-turn wait budget of the saved limits (the app) or a shorter one (tests).
@@ -734,11 +746,12 @@ impl AgentTools for SessionTools<'_> {
     fn top_level(&self) -> TopLevel {
         let levels = self.session.levels();
         let Some(top) = levels.last() else {
-            return TopLevel::default();
+            return TopLevel { approval: AutoScope { tab: self.approval_tab, level: LOCAL_KEY }, ..TopLevel::default() };
         };
         let nested = top.kind == LevelKind::Remote;
         TopLevel {
             key: top.key,
+            approval: AutoScope { tab: self.approval_tab, level: top.key },
             location: nested.then(|| top.label.clone()),
             user: top.user.clone(),
             host: top.host.clone(),

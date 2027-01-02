@@ -2186,6 +2186,7 @@ mod tests {
             user: Some("ubuntu".into()),
             host: Some("lidia".into()),
             sh: Some("zsh".into()),
+            ..TopLevel::default()
         };
         let note = location_note(&remote, &r).expect("a note on a nested level");
         assert!(

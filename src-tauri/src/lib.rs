@@ -24,7 +24,8 @@ use tauri_plugin_window_state::StateFlags;
 pub mod core;
 
 use crate::core::agent::{
-    self, AgentCtx, AgentEvent, ApprovalGate, AutoState, MockAgent, OnDrop, Steer, SteerItem, SteerMode, TurnRules, UserMessage,
+    self, AgentCtx, AgentEvent, ApprovalGate, AutoScope, AutoState, MockAgent, OnDrop, Steer, SteerItem, SteerMode, TurnRules,
+    UserMessage,
 };
 use crate::core::env::{env_setting, home_dir};
 use crate::core::approval::{self, ApprovalPolicy, ManualPolicy, SendKeysMemory};
@@ -85,6 +86,14 @@ static TAB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn next_tab_seq() -> u64 {
     TAB_SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Gives every tab its own stable approve-all scope id, distinct from shell level keys (which start at 0) and from the
+/// fake/default scope 0. Process-global and never reused, so a restarted tab gets a fresh scope.
+static NEXT_APPROVAL_TAB: AtomicU64 = AtomicU64::new(1);
+
+fn next_approval_tab() -> u64 {
+    NEXT_APPROVAL_TAB.fetch_add(1, Ordering::SeqCst)
 }
 
 /// Counts shell spawns, so each one gets its own shim directory name (see `next_shim_id`).
@@ -192,6 +201,8 @@ pub struct Tab {
     owner: Mutex<Option<String>>,
     /// Creation order (see `next_tab_seq`).
     seq: u64,
+    /// Stable approval scope id for this tab (see `next_approval_tab`). Bypass in one tab never applies in another.
+    approval_tab: u64,
     /// The title shown for the terminal and given to the model, set by `set_tab_title`. None when there is none.
     title: Mutex<Option<String>>,
     /// The home directory and guarded folders, for the live file scope (`Terminal::fs_scope`).
@@ -215,7 +226,7 @@ impl Terminal for Tab {
 
     /// The tools over this terminal's session, on the turn's budget and cancel. The view owns the session, not the tab.
     fn view(self: Arc<Self>, budget: Arc<TurnBudget>, cancel: Option<Arc<TurnCancel>>) -> Box<dyn AgentTools> {
-        let mut tools = SessionTools::shared(self.session.clone()).with_budget(budget);
+        let mut tools = SessionTools::shared(self.session.clone()).with_budget(budget).with_approval_tab(self.approval_tab);
         if let Some(cancel) = cancel {
             tools = tools.with_cancel(cancel);
         }
@@ -280,7 +291,7 @@ impl Chat {
     /// A restarted terminal clears the old shell's approval scope and `send_keys` memory; the caller restores the
     /// conversation's saved mode for the new shell. The project-rules notice comes again.
     fn reset_for_new_shell(&self) {
-        self.approvals.set_auto_approve(false, 0);
+        self.approvals.set_auto_approve(false, AutoScope::default());
         *self.approvals.send_keys_memory() = SendKeysMemory::default();
         *lock(&self.project_rules_seen) = None;
     }
@@ -451,9 +462,14 @@ fn chat_and_default(reg: &Reg, chats: &ChatReg, chat_id: &str) -> Result<(Arc<Ch
     Ok((chat_of(chats, chat_id)?, default_tab(reg, chat_id)))
 }
 
-/// The approve-all level of a chat's default terminal: its shell on top. The local level when there is no terminal.
-fn top_key_of(tab: Option<&Tab>) -> u64 {
-    tab.map_or(LOCAL_KEY, |tab| tab.session.top_key())
+/// The approve-all scope of a tab's local shell.
+fn local_scope(tab: &Tab) -> AutoScope {
+    AutoScope { tab: tab.approval_tab, level: LOCAL_KEY }
+}
+
+/// The approve-all scope of a tab's shell on top.
+fn top_scope(tab: &Tab) -> AutoScope {
+    AutoScope { tab: tab.approval_tab, level: tab.session.top_key() }
 }
 
 /// The tab `session_id` when it belongs to `chat_id`. Generic over the tab type, so the ownership rule is testable
@@ -469,19 +485,24 @@ fn tab_in_chat<T>(
         .find(|tab| id(tab.as_ref()) == session_id && owner(tab.as_ref()).as_deref() == Some(chat_id))
 }
 
-/// The chat and the approve-all level of the active tab when it belongs to the chat, else of the default terminal.
-/// The level comes from the terminal, not the frontend.
-fn chat_and_active_level(
+/// The approve-all scope of the active tab when it belongs to the chat, else of the default terminal. None when the chat
+/// has no terminal. The scope comes from the terminal, not the frontend.
+fn active_scope(reg: &Reg, chat_id: &str, session_id: Option<&str>) -> Option<AutoScope> {
+    let default = default_tab(reg, chat_id);
+    let active = session_id.and_then(|id| {
+        tab_in_chat(reg.snapshot(), chat_id, id, |tab| &tab.id, |tab| tab.owner_id())
+    });
+    active.as_deref().or(default.as_deref()).map(top_scope)
+}
+
+/// The chat and its active approve-all scope (see `active_scope`).
+fn chat_and_active_scope(
     reg: &Reg,
     chats: &ChatReg,
     chat_id: &str,
     session_id: Option<&str>,
-) -> Result<(Arc<Chat>, u64), String> {
-    let (chat, default) = chat_and_default(reg, chats, chat_id)?;
-    let active = session_id.and_then(|id| {
-        tab_in_chat(reg.snapshot(), &chat.id, id, |tab| &tab.id, |tab| tab.owner_id())
-    });
-    Ok((chat, top_key_of(active.as_deref().or(default.as_deref()))))
+) -> Result<(Arc<Chat>, Option<AutoScope>), String> {
+    Ok((chat_of(chats, chat_id)?, active_scope(reg, chat_id, session_id)))
 }
 
 /// The terminals of a chat for an agent turn (see `ChatTerminals::new`): the registry's tabs of the chat, read on every
@@ -873,7 +894,8 @@ async fn restart_session(
                 chat.reset_for_new_shell();
                 let bypass = persist.0.as_ref().and_then(|store| store.ui.load().ok())
                     .is_some_and(|state| state.bypass_conversations.contains(&chat.conversation.id()));
-                restore_conversation_approval(&chat, bypass);
+                let scope = reg.get(&session_id).as_deref().map(local_scope);
+                restore_conversation_approval(&chat, scope, bypass);
             }
             Ok(result)
         }
@@ -930,6 +952,7 @@ fn attach_or_spawn(
             agent_control: AtomicBool::new(false),
             owner: Mutex::new(owner),
             seq: seq.unwrap_or_else(next_tab_seq),
+            approval_tab: next_approval_tab(),
             title: Mutex::new(None),
             fs_dirs,
         })
@@ -1423,7 +1446,7 @@ async fn new_conversation(
             return Err(BUSY_REFUSAL.into());
         }
         chat.conversation.reset().map_err(io_err)?;
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
     }
     // Without a store there is no remembered conversation to forget. The remembered one is chat `main`'s (see `load_conversation`).
     if chat.id == MAIN && let Some(store) = persist.0.clone() {
@@ -1466,20 +1489,25 @@ fn answer_questions(
     chat_of(&chats, &chat_id)?.approvals.questions().decide(&call_id, answers)
 }
 
-fn change_conversation_approval(chat: &Chat, level: u64, store: Option<&Persist>, on: bool) -> Result<(), String> {
+fn change_conversation_approval(chat: &Chat, scope: Option<AutoScope>, store: Option<&Persist>, on: bool) -> Result<(), String> {
     let _turn = lock(&chat.turn_cancel);
     let saved = store.ok_or_else(|| NO_STORE.to_string()).and_then(|store| store.ui.set_conversation_bypass(&chat.conversation.id(), on).map_err(|e| e.to_string()));
     if let Err(e) = saved {
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         return Err(format!("approval mode could not be saved; switched to manual for now, but the previous saved mode may return when reopened: {e}"));
     }
-    chat.approvals.set_auto_approve(on, level);
+    if let Some(scope) = scope {
+        chat.approvals.set_auto_approve(on, scope);
+    } else if !on {
+        chat.approvals.set_auto_approve(false, AutoScope::default());
+    }
     Ok(())
 }
 
-/// A persisted mode is restored to the local shell; nested shells retain their usual suspension rules.
-fn restore_conversation_approval(chat: &Chat, bypass: bool) {
-    chat.approvals.set_auto_approve(bypass, LOCAL_KEY);
+/// A persisted bypass is restored to the terminal's local shell; nested shells retain their usual suspension rules. No
+/// terminal means no scope, so bypass stays off without touching the saved flag.
+fn restore_conversation_approval(chat: &Chat, scope: Option<AutoScope>, bypass: bool) {
+    chat.approvals.set_auto_approve(bypass && scope.is_some(), scope.unwrap_or_default());
 }
 
 #[tauri::command]
@@ -1491,12 +1519,17 @@ fn set_auto_approve(
     chats: State<'_, ChatReg>,
     persist: State<'_, PersistState>,
 ) -> Result<(), String> {
-    let (chat, level) = chat_and_active_level(&reg, &chats, &chat_id, session_id.as_deref())?;
-    change_conversation_approval(&chat, level, persist.0.as_deref(), on)
+    let (chat, scope) = chat_and_active_scope(&reg, &chats, &chat_id, session_id.as_deref())?;
+    let scope = match (on, scope) {
+        (true, None) => return Err("no terminal is assigned to this chat; assign a terminal before turning bypass on".into()),
+        (true, Some(scope)) => Some(scope),
+        (false, scope) => scope,
+    };
+    change_conversation_approval(&chat, scope, persist.0.as_deref(), on)
 }
 
-/// Approve-all as the shell on top sees it: `auto` is on (in whichever shell), `suspended` is on but was switched on in
-/// another shell level, so it does not apply here.
+/// Approve-all as the shell on top sees it: `auto` is on in this tab and shell level (or across levels in this tab),
+/// `suspended` is on in another tab or level, so it does not apply here.
 #[derive(Serialize)]
 struct AutoApproveState {
     auto: bool,
@@ -1511,8 +1544,12 @@ fn auto_approve_state(
     chats: State<'_, ChatReg>,
     settings: State<'_, SettingsState>,
 ) -> Result<AutoApproveState, String> {
-    let (chat, level) = chat_and_active_level(&reg, &chats, &chat_id, session_id.as_deref())?;
-    let state = chat.approvals.auto_state_across(level, follows_local(settings.0.as_deref()));
+    let (chat, scope) = chat_and_active_scope(&reg, &chats, &chat_id, session_id.as_deref())?;
+    let state = match scope {
+        Some(scope) => chat.approvals.auto_state_across(scope, follows_local(settings.0.as_deref())),
+        None if chat.approvals.auto_approve() => AutoState::Suspended,
+        None => AutoState::Off,
+    };
     Ok(AutoApproveState { auto: state != AutoState::Off, suspended: state == AutoState::Suspended })
 }
 
@@ -1612,8 +1649,10 @@ fn get_status(
             |tab| tab.session.stats(),
         ),
         auto_approve: chat.approvals.auto_approve(),
-        auto_approve_suspended: chat.approvals.auto_state_across(top_key_of(shell), follows_local(settings.0.as_deref()))
-            == AutoState::Suspended,
+        auto_approve_suspended: match active_scope(&reg, &chat_id, session_id.as_deref()) {
+            Some(scope) => chat.approvals.auto_state_across(scope, follows_local(settings.0.as_deref())) == AutoState::Suspended,
+            None => chat.approvals.auto_approve(),
+        },
         nonces: shell.map(|tab| tab.session.nonces()).unwrap_or_default(),
         agent_busy: chat.agent_busy.load(Ordering::SeqCst),
         agent_control: shell.is_some_and(|tab| tab.agent_control.load(Ordering::SeqCst)),
@@ -1832,6 +1871,7 @@ struct LoadedConversation {
 async fn load_conversation(
     chat_id: String,
     id: String,
+    reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
     persist: State<'_, PersistState>,
     claims: State<'_, Claims>,
@@ -1861,7 +1901,8 @@ async fn load_conversation(
         let bypass = store.ui.load().map_err(|e| e.to_string())?.bypass_conversations.contains(&id);
         chat.conversation.restore(id.clone(), resumed.history, todos.clone(), in_turn);
         chat.conversation.set_last_usage(context.clone());
-        restore_conversation_approval(&chat, bypass);
+        let scope = default_tab(&reg, &chat.id).as_deref().map(local_scope);
+        restore_conversation_approval(&chat, scope, bypass);
     }
     // The remembered last conversation is one value for the app, so only chat `main` writes it.
     if chat.id == MAIN {
@@ -2119,7 +2160,7 @@ async fn compact_conversation(
     {
         let _turn = lock(&chat.turn_cancel);
         chat.conversation.adopt(new_id.clone(), seeded, current_todos);
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         chat.conversation.set_last_usage(None);
     }
     drop(end);
@@ -2277,7 +2318,7 @@ async fn fork_conversation(
     {
         let _turn = lock(&chat.turn_cancel);
         chat.conversation.adopt(new_id.clone(), History::from_messages(snapshot.clone()), current_todos);
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         chat.conversation.set_last_usage(out_context.clone());
     }
     drop(end);
@@ -2318,7 +2359,7 @@ fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> R
     for chat in chats {
         if target.is_none_or(|id| chat.conversation.id() == id) {
             chat.conversation.reset().map_err(io_err)?;
-            chat.approvals.set_auto_approve(false, LOCAL_KEY);
+            chat.approvals.set_auto_approve(false, AutoScope::default());
             reset.push(chat.id.clone());
         }
     }
@@ -2998,22 +3039,27 @@ mod tests {
         let tmp = core::settings::test_support::TempDir::new();
         let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
         let chat = Chat::new("main").unwrap();
+        let scope = AutoScope { tab: 3, level: LOCAL_KEY };
         let old_id = chat.conversation.id();
-        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
+        change_conversation_approval(&chat, Some(scope), Some(&store), true).unwrap();
         assert!(chat.approvals.auto_approve());
         assert!(store.ui.load().unwrap().bypass_conversations.contains(&old_id));
         chat.conversation.reset().unwrap();
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         assert!(!store.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()));
         assert!(store.ui.load().unwrap().bypass_conversations.contains(&old_id));
         let reopened = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
-        restore_conversation_approval(&chat, reopened.ui.load().unwrap().bypass_conversations.contains(&old_id));
-        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::On);
-        assert_eq!(chat.approvals.auto_state(LOCAL_KEY + 1), AutoState::Suspended);
-        restore_conversation_approval(&chat, reopened.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()));
+        restore_conversation_approval(&chat, Some(scope), reopened.ui.load().unwrap().bypass_conversations.contains(&old_id));
+        assert_eq!(chat.approvals.auto_state(scope), AutoState::On);
+        assert_eq!(chat.approvals.auto_state(AutoScope { tab: scope.tab, level: LOCAL_KEY + 1 }), AutoState::Suspended);
+        restore_conversation_approval(
+            &chat,
+            Some(scope),
+            reopened.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()),
+        );
         assert!(!chat.approvals.auto_approve());
-        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
-        assert!(change_conversation_approval(&chat, LOCAL_KEY, None, false).is_err());
+        change_conversation_approval(&chat, Some(scope), Some(&store), true).unwrap();
+        assert!(change_conversation_approval(&chat, None, None, false).is_err());
         assert!(!chat.approvals.auto_approve());
     }
 
@@ -3025,7 +3071,7 @@ mod tests {
         let other = Arc::new(Chat::new("c1").unwrap());
         let id = chat.conversation.id();
         let other_id = other.conversation.id();
-        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
+        change_conversation_approval(&chat, Some(AutoScope { tab: 3, level: LOCAL_KEY }), Some(&store), true).unwrap();
         let chats = in_lock_order(vec![chat.clone(), other.clone()]);
         assert_eq!(delete_saved(&chats, &store, Some(&id)).unwrap(), vec!["main".to_string()]);
         assert_ne!(chat.conversation.id(), id, "the deleted chat was reset");
@@ -3372,8 +3418,28 @@ mod tests {
         let (chat, tab) = chat_and_default(&reg, &chats, "main").expect("a chat with no terminal is legal");
         assert_eq!(chat.id, "main");
         assert!(tab.is_none());
-        assert_eq!(top_key_of(None), LOCAL_KEY);
+        assert_eq!(active_scope(&reg, "main", None), None);
         assert!(chat_and_default(&reg, &chats, "absent").is_err(), "a missing chat is still no session");
+    }
+
+    #[test]
+    fn approval_tab_ids_are_distinct_and_bypass_stays_in_one_tab() {
+        let tab1 = next_approval_tab();
+        let tab2 = next_approval_tab();
+        assert_ne!(tab1, tab2);
+        let gate = ApprovalGate::new();
+        let scope1 = AutoScope { tab: tab1, level: LOCAL_KEY };
+        let scope2 = AutoScope { tab: tab2, level: LOCAL_KEY };
+        gate.set_auto_approve(true, scope2);
+        assert_eq!(gate.auto_state(scope1), AutoState::Suspended);
+        assert_eq!(gate.auto_state_across(scope1, false), AutoState::Suspended);
+        assert_eq!(gate.auto_state_across(scope1, true), AutoState::Suspended, "another tab never gets this bypass");
+        assert_eq!(gate.auto_state(scope2), AutoState::On);
+        assert_eq!(
+            gate.auto_state_across(AutoScope { tab: tab2, level: LOCAL_KEY + 1 }, true),
+            AutoState::On,
+            "the same tab follows across levels"
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use watt_terminal_lib::core::agent::{AgentCtx, AgentEvent, ApprovalGate, DENIED};
+use watt_terminal_lib::core::agent::{AgentCtx, AgentEvent, ApprovalGate, AutoScope, DENIED};
 use watt_terminal_lib::core::approval::RegexPolicy;
 use watt_terminal_lib::core::foreground::ForegroundKind;
 use watt_terminal_lib::core::observer::InputState;
@@ -187,7 +187,7 @@ fn approve_all_from_the_local_shell_is_suspended_in_the_nested_shell() {
     wait_prompt(&h);
     let s = h.arc();
     let gate = Arc::new(ApprovalGate::with_timeout(Duration::from_secs(5)));
-    gate.set_auto_approve(true, h.top_key());
+    gate.set_auto_approve(true, AutoScope::shell(h.top_key()));
 
     let (local, local_log) = agent_run(s.clone(), gate.clone(), rules(&[]), "echo local-all");
     assert_eq!(local.join().expect("thread").map(|_| ()), Ok(()));

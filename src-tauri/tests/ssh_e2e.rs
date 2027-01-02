@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use watt_terminal_lib::core::agent::{AgentCtx, AgentEvent, ApprovalGate, DENIED, TurnRules};
+use watt_terminal_lib::core::agent::{AgentCtx, AgentEvent, ApprovalGate, AutoScope, DENIED, TurnRules};
 use watt_terminal_lib::core::approval::RegexPolicy;
 use watt_terminal_lib::core::foreground::ForegroundKind;
 use watt_terminal_lib::core::observer::{InputState, LevelKind, LOCAL_KEY};
@@ -364,7 +364,7 @@ fn ssh_into_bash_integrates_and_the_agent_works_there() {
     let s = h.arc();
     // Approve-all is switched on in the local shell, before the connection.
     let gate_all = Arc::new(ApprovalGate::with_timeout(CARD_WAIT));
-    gate_all.set_auto_approve(true, h.top_key());
+    gate_all.set_auto_approve(true, AutoScope::shell(h.top_key()));
 
     let ssh = connect(&h, &remote, "tester");
     let label = expected_label(&ssh);
@@ -787,7 +787,7 @@ fn send_keys_types_into_an_unintegrated_remote_shell_with_approval_and_integrati
         h.screen_snapshot().rows
     );
 
-    gate.set_auto_approve(true, h.top_key());
+    gate.set_auto_approve(true, AutoScope::shell(h.top_key()));
     ctx.call_tool("send_keys", json!({"text": "echo again", "keys": ["Enter"]})).expect("asks again under approve-all");
     let reasons: Vec<&'static str> = log
         .lock()
