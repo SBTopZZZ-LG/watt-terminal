@@ -503,7 +503,7 @@ fn drop_while_in_flight(cycle: usize, stalled: bool) {
     let home = make_real_home();
     let shim_dir = shim::dir_for(&tag);
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let cfg = SpawnConfig { rows: 30, cols: 120, real_zdotdir: Some(home.clone()), histfile: None };
+    let cfg = SpawnConfig { rows: 30, cols: 120, real_zdotdir: Some(home.clone()), histfile: None, start_dir: None };
     let s = Arc::new(Session::spawn(&tag, cfg, Box::new(ChanSink(tx))).expect("spawn session"));
 
     // Renderer: counts bytes and acks them unless stalled. It holds a Weak, so the test owns the Session.

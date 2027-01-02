@@ -245,7 +245,7 @@ function McpLogs({ logs }: { logs: McpLogsState }) {
  * open log with them), and applies each change's returned view. A poll is skipped while a change is in flight. Responses are
  * applied in the order they were asked, so a poll that started before a change cannot overwrite the change's view.
  */
-export function McpTab({ active }: { active: boolean }) {
+export function McpTab({ active, locked }: { active: boolean; locked: boolean }) {
   const [view, setView] = useState<McpView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -347,7 +347,7 @@ export function McpTab({ active }: { active: boolean }) {
       view={view}
       loadError={loadError}
       actionError={actionError}
-      busy={pending > 0}
+      busy={pending > 0 || locked}
       panel={panel}
       logs={logs}
       askRemove={askRemove}

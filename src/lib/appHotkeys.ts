@@ -23,7 +23,7 @@ export type AppHotkey = 'find' | 'find-terminal' | 'clear' | 'zoom-in' | 'zoom-o
 /** Let composition and focused transient UI handle Escape first. */
 export function fullscreenEscape(event: Pick<KeyboardEvent, 'key' | 'keyCode' | 'isComposing' | 'defaultPrevented'>, target: Pick<Element, 'closest'> | null): boolean {
   if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return false;
-  return !target?.closest('[role="dialog"], .chat-find, [aria-expanded="true"][aria-controls="command-menu"]');
+  return !target?.closest('[role="dialog"], .chat-find, [aria-expanded="true"][aria-controls="command-menu"], .context-menu, .bar-mcp, .context-meter-wrap');
 }
 
 export interface HotkeyEvent {

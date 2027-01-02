@@ -59,7 +59,7 @@ fn start_capturing(id: &str, cols: u16) -> (Arc<Session>, Arc<Mutex<Vec<u8>>>) {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let histfile = history_path(id);
     let _ = std::fs::remove_file(&histfile);
-    let cfg = SpawnConfig { rows: 30, cols, real_zdotdir: None, histfile: Some(histfile) };
+    let cfg = SpawnConfig { rows: 30, cols, real_zdotdir: None, histfile: Some(histfile), start_dir: None };
     let session = Arc::new(Session::spawn(id, cfg, Box::new(ChanSink(tx))).expect("spawn the PowerShell session"));
     let log: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let log_thread = Arc::clone(&log);

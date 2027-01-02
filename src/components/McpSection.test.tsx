@@ -121,10 +121,34 @@ describe('McpSection: the list', () => {
     expect(tagHolding(html, 'button', '>Restart<')).toContain('disabled=""');
   });
 
-  it('while a change is in flight, the controls that change a server are off', () => {
+  it('while a change is in flight, the controls that change a server are off, but Logs and Tools stay usable', () => {
     const html = render({ busy: true });
     expect(tagHolding(html, 'button', '>Add server<')).toContain('disabled=""');
+    expect(tagHolding(html, 'button', '>Restart<')).toContain('disabled=""');
+    expect(tagHolding(html, 'button', '>Edit<')).toContain('disabled=""');
     expect(tagHolding(html, 'button', '>Remove<')).toContain('disabled=""');
+    expect(tagHolding(html, 'input', 'Enabled')).toContain('disabled=""');
+    expect(tagHolding(html, 'select', 'Ask each time')).toContain('disabled=""');
+    expect(tagHolding(html, 'button', '>Logs<')).not.toContain('disabled=""');
+    expect(tagHolding(html, 'button', '>Tools (1)<')).not.toContain('disabled=""');
+  });
+
+  it('busy disables the add and edit panels and the per-tool approval selects', () => {
+    const add = render({ busy: true, panel: { kind: 'add' } });
+    expect(tagHolding(add, 'button', '>Form<')).toContain('disabled=""');
+    expect(tagHolding(add, 'button', '>Paste JSON<')).toContain('disabled=""');
+    expect(tagHolding(add, 'button', '>Add server<')).toContain('disabled=""');
+    const edit = render({ busy: true, panel: { kind: 'edit', name: 'context7' } });
+    expect(tagHolding(edit, 'input', 'aria-label="header value"')).toContain('disabled=""');
+    const tools = renderToStaticMarkup(
+      <McpToolList
+        name="fetch"
+        tools={[{ name: 'fetch', description: 'Fetch a URL', override: null, effective: 'ask' }]}
+        busy
+        onToolApproval={NOOP}
+      />,
+    );
+    expect(tagHolding(tools, 'select', 'Approval for fetch')).toContain('disabled=""');
   });
 
   it('the server approval select offers the three levels', () => {

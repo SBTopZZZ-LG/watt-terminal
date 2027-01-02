@@ -24,7 +24,8 @@ use tauri_plugin_window_state::StateFlags;
 pub mod core;
 
 use crate::core::agent::{
-    self, AgentCtx, AgentEvent, ApprovalGate, AutoState, MockAgent, OnDrop, Steer, SteerItem, SteerMode, TurnRules, UserMessage,
+    self, AgentCtx, AgentEvent, ApprovalGate, AutoScope, AutoState, MockAgent, OnDrop, Steer, SteerItem, SteerMode, TurnRules,
+    UserMessage,
 };
 use crate::core::env::{env_setting, home_dir};
 use crate::core::approval::{self, ApprovalPolicy, ManualPolicy, SendKeysMemory};
@@ -85,6 +86,14 @@ static TAB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn next_tab_seq() -> u64 {
     TAB_SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Gives every tab its own stable approve-all scope id, distinct from shell level keys (which start at 0) and from the
+/// fake/default scope 0. Process-global and never reused, so a restarted tab gets a fresh scope.
+static NEXT_APPROVAL_TAB: AtomicU64 = AtomicU64::new(1);
+
+fn next_approval_tab() -> u64 {
+    NEXT_APPROVAL_TAB.fetch_add(1, Ordering::SeqCst)
 }
 
 /// Counts shell spawns, so each one gets its own shim directory name (see `next_shim_id`).
@@ -192,6 +201,8 @@ pub struct Tab {
     owner: Mutex<Option<String>>,
     /// Creation order (see `next_tab_seq`).
     seq: u64,
+    /// Stable approval scope id for this tab (see `next_approval_tab`). Bypass in one tab never applies in another.
+    approval_tab: u64,
     /// The title shown for the terminal and given to the model, set by `set_tab_title`. None when there is none.
     title: Mutex<Option<String>>,
     /// The home directory and guarded folders, for the live file scope (`Terminal::fs_scope`).
@@ -215,7 +226,7 @@ impl Terminal for Tab {
 
     /// The tools over this terminal's session, on the turn's budget and cancel. The view owns the session, not the tab.
     fn view(self: Arc<Self>, budget: Arc<TurnBudget>, cancel: Option<Arc<TurnCancel>>) -> Box<dyn AgentTools> {
-        let mut tools = SessionTools::shared(self.session.clone()).with_budget(budget);
+        let mut tools = SessionTools::shared(self.session.clone()).with_budget(budget).with_approval_tab(self.approval_tab);
         if let Some(cancel) = cancel {
             tools = tools.with_cancel(cancel);
         }
@@ -280,7 +291,7 @@ impl Chat {
     /// A restarted terminal clears the old shell's approval scope and `send_keys` memory; the caller restores the
     /// conversation's saved mode for the new shell. The project-rules notice comes again.
     fn reset_for_new_shell(&self) {
-        self.approvals.set_auto_approve(false, 0);
+        self.approvals.set_auto_approve(false, AutoScope::default());
         *self.approvals.send_keys_memory() = SendKeysMemory::default();
         *lock(&self.project_rules_seen) = None;
     }
@@ -451,9 +462,47 @@ fn chat_and_default(reg: &Reg, chats: &ChatReg, chat_id: &str) -> Result<(Arc<Ch
     Ok((chat_of(chats, chat_id)?, default_tab(reg, chat_id)))
 }
 
-/// The approve-all level of a chat's default terminal: its shell on top. The local level when there is no terminal.
-fn top_key_of(tab: Option<&Tab>) -> u64 {
-    tab.map_or(LOCAL_KEY, |tab| tab.session.top_key())
+/// The approve-all scope of a tab's local shell.
+fn local_scope(tab: &Tab) -> AutoScope {
+    AutoScope { tab: tab.approval_tab, level: LOCAL_KEY }
+}
+
+/// The approve-all scope of a tab's shell on top.
+fn top_scope(tab: &Tab) -> AutoScope {
+    AutoScope { tab: tab.approval_tab, level: tab.session.top_key() }
+}
+
+/// The tab `session_id` when it belongs to `chat_id`. Generic over the tab type, so the ownership rule is testable
+/// without a PTY.
+fn tab_in_chat<T>(
+    tabs: Vec<Arc<T>>,
+    chat_id: &str,
+    session_id: &str,
+    id: impl Fn(&T) -> &str,
+    owner: impl Fn(&T) -> Option<String>,
+) -> Option<Arc<T>> {
+    tabs.into_iter()
+        .find(|tab| id(tab.as_ref()) == session_id && owner(tab.as_ref()).as_deref() == Some(chat_id))
+}
+
+/// The approve-all scope of the active tab when it belongs to the chat, else of the default terminal. None when the chat
+/// has no terminal. The scope comes from the terminal, not the frontend.
+fn active_scope(reg: &Reg, chat_id: &str, session_id: Option<&str>) -> Option<AutoScope> {
+    let default = default_tab(reg, chat_id);
+    let active = session_id.and_then(|id| {
+        tab_in_chat(reg.snapshot(), chat_id, id, |tab| &tab.id, |tab| tab.owner_id())
+    });
+    active.as_deref().or(default.as_deref()).map(top_scope)
+}
+
+/// The chat and its active approve-all scope (see `active_scope`).
+fn chat_and_active_scope(
+    reg: &Reg,
+    chats: &ChatReg,
+    chat_id: &str,
+    session_id: Option<&str>,
+) -> Result<(Arc<Chat>, Option<AutoScope>), String> {
+    Ok((chat_of(chats, chat_id)?, active_scope(reg, chat_id, session_id)))
 }
 
 /// The terminals of a chat for an agent turn (see `ChatTerminals::new`): the registry's tabs of the chat, read on every
@@ -706,7 +755,7 @@ async fn start_session(
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
 ) -> Result<StartResult, String> {
-    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None, None, true)
+    attach_or_spawn(fs_dirs(&app), &reg, &chats, &session_id, &next_shim_id(), rows, cols, on_data, on_events, None, None, None, true)
 }
 
 /// Starts a new shell when the terminal has exited: the dead tab is removed and a fresh one spawned under the same id,
@@ -743,6 +792,7 @@ async fn restart_session(
             on_events,
             None,
             None,
+            None,
             true,
         );
     };
@@ -760,9 +810,12 @@ async fn restart_session(
             on_events,
             None,
             None,
+            None,
             true,
         );
     }
+    // Read the old shell's directory before removing it, so a local restart can open in the same folder.
+    let start_dir = restart_start_dir(old.session.cwd().as_ref());
     let owner = old.owner_id();
     let seq = old.seq;
     let Some(chat) = owner.as_deref().and_then(|id| chats.get(id)).filter(|chat| !chat.closed.load(Ordering::SeqCst))
@@ -781,6 +834,7 @@ async fn restart_session(
             on_events,
             None,
             Some(seq),
+            start_dir,
             false,
         ) {
             Ok(result) => Ok(result),
@@ -830,6 +884,7 @@ async fn restart_session(
         on_events,
         owner,
         Some(seq),
+        start_dir,
         false,
     ) {
         Ok(result) => {
@@ -839,7 +894,8 @@ async fn restart_session(
                 chat.reset_for_new_shell();
                 let bypass = persist.0.as_ref().and_then(|store| store.ui.load().ok())
                     .is_some_and(|state| state.bypass_conversations.contains(&chat.conversation.id()));
-                restore_conversation_approval(&chat, bypass);
+                let scope = reg.get(&session_id).as_deref().map(local_scope);
+                restore_conversation_approval(&chat, scope, bypass);
             }
             Ok(result)
         }
@@ -851,10 +907,20 @@ async fn restart_session(
     }
 }
 
+/// The local directory a restarted shell should open in: the old tab's live cwd when its host is this machine and the
+/// directory still exists. A nested/remote shell or a directory that is gone keeps the default start directory.
+fn restart_start_dir(cwd: Option<&Cwd>) -> Option<PathBuf> {
+    let cwd = cwd.filter(|cwd| is_local_cwd(cwd))?;
+    let path = PathBuf::from(&cwd.path);
+    path.is_dir().then_some(path)
+}
+
 /// Attaches to the tab `session_id`, spawning its shell first if there is none. `shim_id` names the shim directory on
-/// spawn. `owner` is the chat a restarted tab keeps, `seq` its kept order; a fresh spawn has neither, except `MAIN`,
-/// which joins chat `MAIN`. `bootstrap_main` lets a start attach `MAIN` to chat `MAIN`: a restart never bootstraps, so
-/// a moved `main` tab is not pulled back and taking the gate cannot deadlock against `assign_tab`.
+/// spawn, `start_dir` the directory a restarted local shell opens in (None keeps the shell's default). `owner` is the
+/// chat a restarted tab keeps, `seq` its kept order; a fresh spawn has neither, except `MAIN`, which joins chat `MAIN`.
+/// `bootstrap_main` lets a start attach `MAIN` to chat `MAIN` only when it is a fresh spawn: an existing tab re-attaching
+/// on page reload keeps its ownership (hide-from-agent / closed-main stays), a moved `main` tab is not pulled back, and
+/// taking the gate cannot deadlock against `assign_tab`. A restart never bootstraps.
 #[allow(clippy::too_many_arguments)]
 fn attach_or_spawn(
     fs_dirs: FsDirs,
@@ -868,6 +934,7 @@ fn attach_or_spawn(
     on_events: Channel<Value>,
     owner: Option<String>,
     seq: Option<u64>,
+    start_dir: Option<PathBuf>,
     bootstrap_main: bool,
 ) -> Result<StartResult, String> {
     let mut pending = Some((on_data, on_events));
@@ -875,7 +942,7 @@ fn attach_or_spawn(
         let (data, events) = pending.take().ok_or("channels already used")?;
         let channels = Arc::new(Channels::default());
         channels.attach(data, events);
-        let cfg = SpawnConfig { rows, cols, real_zdotdir: None, histfile: dev_histfile() };
+        let cfg = SpawnConfig { rows, cols, real_zdotdir: None, histfile: dev_histfile(), start_dir };
         let session = Session::spawn(shim_id, cfg, Box::new(RawSink(channels.clone()))).map_err(io_err)?;
         session.set_event_sink(Arc::new(EventsSink(channels.clone())));
         Ok(Tab {
@@ -885,6 +952,7 @@ fn attach_or_spawn(
             agent_control: AtomicBool::new(false),
             owner: Mutex::new(owner),
             seq: seq.unwrap_or_else(next_tab_seq),
+            approval_tab: next_approval_tab(),
             title: Mutex::new(None),
             fs_dirs,
         })
@@ -892,14 +960,13 @@ fn attach_or_spawn(
     if let Some((data, events)) = pending.take() {
         reattach_channels(&tab.channels, data, events, || tab.session.reset_flow_control());
     }
-    if bootstrap_main
+    if spawned
+        && bootstrap_main
         && let Some(chat_id) = owner_for_session(session_id)
     {
-        // A new or unowned tab joins its chat on start; one moved to another chat stays there.
-        if spawned || tab.owner_id().is_none() {
-            ensure_chat(chats, chat_id)?;
-            assign_tab(reg, chats, chat_id, session_id, true)?;
-        }
+        // Only a fresh `main` spawn claims chat `main`; an existing tab keeps its owner on reload.
+        ensure_chat(chats, chat_id)?;
+        assign_tab(reg, chats, chat_id, session_id, true)?;
     }
     Ok(StartResult { spawned, nonce: tab.session.nonce().to_string() })
 }
@@ -1010,6 +1077,17 @@ fn auto_compact(service: Option<&SettingsService>) -> bool {
     service.and_then(|s| s.agent_settings().ok()).is_none_or(|agent| agent.auto_compact)
 }
 
+/// The context limit for a side call on `chat` with `settings`: the smaller of the configured limit and the one learned
+/// for this endpoint and model (same rule as `LlmAgent::effective_limit`).
+fn effective_limit_for(chat: &Chat, settings: &LlmSettings) -> Option<u32> {
+    let key = agent_loop::model_key(&settings.chat_url, &settings.model);
+    let learned = lock(&chat.conversation.learned_limits()).get(&key).copied();
+    match (settings.context_limit, learned) {
+        (Some(configured), Some(learned)) => Some(configured.min(learned)),
+        (configured, learned) => configured.or(learned),
+    }
+}
+
 /// Starts one background compaction job on a std thread named `compaction`. The side call uses the job's own cancel
 /// token, never the turn's, so cancelling the turn does not abort summarization. The finisher takes `turn_cancel`,
 /// checks the chat is still open, and either leaves the summary Ready (while busy) or applies, saves and emits `done`
@@ -1026,11 +1104,13 @@ fn spawn_compaction(
     store: Option<Arc<Persist>>,
     tab: Option<Arc<Tab>>,
 ) {
-    let _ = thread::Builder::new().name("compaction".into()).spawn(move || {
-        let input = side::summarizer_input(&snapshot, side::budget_chars(settings.context_limit, 1024));
-        let request = format!(
-            "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
-        );
+    let input = side::summarizer_input(&snapshot, side::budget_chars(effective_limit_for(&chat, &settings), 1024));
+    let request = format!(
+        "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
+    );
+    let spawned_chat = chat.clone();
+    let spawned_job = job;
+    let spawned = thread::Builder::new().name("compaction".into()).spawn(move || {
         let result = tauri::async_runtime::block_on(
             SideCall::new(&client, &settings, &conversation_id, 1024, cancel)
                 .ask(side::SUMMARY_SYSTEM, vec![json!({"role": "user", "content": request})], Duration::from_secs(90)),
@@ -1079,6 +1159,14 @@ fn spawn_compaction(
             }
         }
     });
+    if let Err(e) = spawned {
+        let message = format!(
+            "Automatic compaction failed: could not start the compaction task ({e}). Send a message to continue with older context trimmed, or retry compaction."
+        );
+        if spawned_chat.conversation.compaction().finish_err(spawned_job, message.clone()) {
+            spawned_chat.send_agent(&AgentEvent::Compaction { phase: "failed", message: Some(message) });
+        }
+    }
 }
 
 /// Writes the images of a message to the attachment store, before the message is recorded. Without a store there is
@@ -1127,6 +1215,10 @@ async fn agent_message(
     .await?;
     let cancel = Arc::new(TurnCancel::new());
     let (history, todos, conversation_id) = chat.begin_turn(&cancel)?;
+    // A model change resets this conversation's calibration and offered-tools baseline before the turn builds its agent.
+    if let Some((llm_settings, _)) = &chosen {
+        chat.conversation.observe_model(&agent_loop::model_key(&llm_settings.chat_url, &llm_settings.model));
+    }
     // Opened for an agent turn only: side commands also take the slot through `begin_turn`, and never get a mailbox.
     chat.steer.open();
     // The default terminal and the project instructions come from the terminal's live working directory, read after the
@@ -1282,15 +1374,17 @@ async fn agent_message(
             Some(agent) => agent::run_reply(agent, &message, &ctx),
             None => agent::run_reply(&mut MockAgent, &message, &ctx),
         }
-        // The history is final now. The end of a turn is saved as finished, whether it completed, was cancelled, or
-        // failed. Then the turn is ended (frees the slot), and only then `Done` is sent: a message the user sends on the
-        // back of `Done` finds the agent free. The guard above is fired here, so it does not end the turn a second time.
+        // The history is final now. A summary that finished while the turn was ending is applied before the save (still
+        // inside the busy turn, so no step is mid-flight), so disk and the next message see the compacted form. The
+        // end-of-turn is saved as finished, whether it completed, was cancelled, or failed. Then the turn is ended (frees
+        // the slot), and only then `Done` is sent: a message the user sends on the back of `Done` finds the agent free.
+        // The guard above is fired here, so it does not end the turn a second time. The finisher still handles a summary
+        // that completes after the turn ends.
+        worker.apply_ready_idle();
         if let (Some(agent), Some(store), Some(state)) = (llm.as_ref(), store.as_ref(), saved.as_ref()) {
             save_conversation(store, worker_tab.as_ref().and_then(|tab| tab.session.cwd()), state, agent.redactor(), false);
         }
         end.fire();
-        // A summary that finished while the turn was ending is applied now, before `Done`, so the next message sees it.
-        worker.apply_ready_idle();
         emit(AgentEvent::Done);
     });
     if let Err(e) = spawned {
@@ -1352,7 +1446,7 @@ async fn new_conversation(
             return Err(BUSY_REFUSAL.into());
         }
         chat.conversation.reset().map_err(io_err)?;
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
     }
     // Without a store there is no remembered conversation to forget. The remembered one is chat `main`'s (see `load_conversation`).
     if chat.id == MAIN && let Some(store) = persist.0.clone() {
@@ -1395,31 +1489,47 @@ fn answer_questions(
     chat_of(&chats, &chat_id)?.approvals.questions().decide(&call_id, answers)
 }
 
-fn change_conversation_approval(chat: &Chat, level: u64, store: Option<&Persist>, on: bool) -> Result<(), String> {
+fn change_conversation_approval(chat: &Chat, scope: Option<AutoScope>, store: Option<&Persist>, on: bool) -> Result<(), String> {
     let _turn = lock(&chat.turn_cancel);
     let saved = store.ok_or_else(|| NO_STORE.to_string()).and_then(|store| store.ui.set_conversation_bypass(&chat.conversation.id(), on).map_err(|e| e.to_string()));
     if let Err(e) = saved {
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         return Err(format!("approval mode could not be saved; switched to manual for now, but the previous saved mode may return when reopened: {e}"));
     }
-    chat.approvals.set_auto_approve(on, level);
+    if let Some(scope) = scope {
+        chat.approvals.set_auto_approve(on, scope);
+    } else if !on {
+        chat.approvals.set_auto_approve(false, AutoScope::default());
+    }
     Ok(())
 }
 
-/// A persisted mode is restored to the local shell; nested shells retain their usual suspension rules.
-fn restore_conversation_approval(chat: &Chat, bypass: bool) {
-    chat.approvals.set_auto_approve(bypass, LOCAL_KEY);
+/// A persisted bypass is restored to the terminal's local shell; nested shells retain their usual suspension rules. No
+/// terminal means no scope, so bypass stays off without touching the saved flag.
+fn restore_conversation_approval(chat: &Chat, scope: Option<AutoScope>, bypass: bool) {
+    chat.approvals.set_auto_approve(bypass && scope.is_some(), scope.unwrap_or_default());
 }
 
 #[tauri::command]
-fn set_auto_approve(chat_id: String, on: bool, reg: State<'_, Reg>, chats: State<'_, ChatReg>, persist: State<'_, PersistState>) -> Result<(), String> {
-    // The shell on top is the level approve-all is tied to. The terminal supplies it, not the frontend.
-    let (chat, tab) = chat_and_default(&reg, &chats, &chat_id)?;
-    change_conversation_approval(&chat, top_key_of(tab.as_deref()), persist.0.as_deref(), on)
+fn set_auto_approve(
+    chat_id: String,
+    on: bool,
+    session_id: Option<String>,
+    reg: State<'_, Reg>,
+    chats: State<'_, ChatReg>,
+    persist: State<'_, PersistState>,
+) -> Result<(), String> {
+    let (chat, scope) = chat_and_active_scope(&reg, &chats, &chat_id, session_id.as_deref())?;
+    let scope = match (on, scope) {
+        (true, None) => return Err("no terminal is assigned to this chat; assign a terminal before turning bypass on".into()),
+        (true, Some(scope)) => Some(scope),
+        (false, scope) => scope,
+    };
+    change_conversation_approval(&chat, scope, persist.0.as_deref(), on)
 }
 
-/// Approve-all as the shell on top sees it: `auto` is on (in whichever shell), `suspended` is on but was switched on in
-/// another shell level, so it does not apply here.
+/// Approve-all as the shell on top sees it: `auto` is on in this tab and shell level (or across levels in this tab),
+/// `suspended` is on in another tab or level, so it does not apply here.
 #[derive(Serialize)]
 struct AutoApproveState {
     auto: bool,
@@ -1429,12 +1539,17 @@ struct AutoApproveState {
 #[tauri::command]
 fn auto_approve_state(
     chat_id: String,
+    session_id: Option<String>,
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
     settings: State<'_, SettingsState>,
 ) -> Result<AutoApproveState, String> {
-    let (chat, tab) = chat_and_default(&reg, &chats, &chat_id)?;
-    let state = chat.approvals.auto_state_across(top_key_of(tab.as_deref()), follows_local(settings.0.as_deref()));
+    let (chat, scope) = chat_and_active_scope(&reg, &chats, &chat_id, session_id.as_deref())?;
+    let state = match scope {
+        Some(scope) => chat.approvals.auto_state_across(scope, follows_local(settings.0.as_deref())),
+        None if chat.approvals.auto_approve() => AutoState::Suspended,
+        None => AutoState::Off,
+    };
     Ok(AutoApproveState { auto: state != AutoState::Off, suspended: state == AutoState::Suspended })
 }
 
@@ -1534,8 +1649,10 @@ fn get_status(
             |tab| tab.session.stats(),
         ),
         auto_approve: chat.approvals.auto_approve(),
-        auto_approve_suspended: chat.approvals.auto_state_across(top_key_of(shell), follows_local(settings.0.as_deref()))
-            == AutoState::Suspended,
+        auto_approve_suspended: match active_scope(&reg, &chat_id, session_id.as_deref()) {
+            Some(scope) => chat.approvals.auto_state_across(scope, follows_local(settings.0.as_deref())) == AutoState::Suspended,
+            None => chat.approvals.auto_approve(),
+        },
         nonces: shell.map(|tab| tab.session.nonces()).unwrap_or_default(),
         agent_busy: chat.agent_busy.load(Ordering::SeqCst),
         agent_control: shell.is_some_and(|tab| tab.agent_control.load(Ordering::SeqCst)),
@@ -1754,6 +1871,7 @@ struct LoadedConversation {
 async fn load_conversation(
     chat_id: String,
     id: String,
+    reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
     persist: State<'_, PersistState>,
     claims: State<'_, Claims>,
@@ -1783,7 +1901,8 @@ async fn load_conversation(
         let bypass = store.ui.load().map_err(|e| e.to_string())?.bypass_conversations.contains(&id);
         chat.conversation.restore(id.clone(), resumed.history, todos.clone(), in_turn);
         chat.conversation.set_last_usage(context.clone());
-        restore_conversation_approval(&chat, bypass);
+        let scope = default_tab(&reg, &chat.id).as_deref().map(local_scope);
+        restore_conversation_approval(&chat, scope, bypass);
     }
     // The remembered last conversation is one value for the app, so only chat `main` writes it.
     if chat.id == MAIN {
@@ -1877,7 +1996,7 @@ async fn ask_btw(
         Ok((chosen.0, client))
     })
     .await?;
-    let mut messages = side::conversation_context(&snapshot, side::budget_chars(llm_settings.context_limit, 1200));
+    let mut messages = side::conversation_context(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 1200));
     messages.push(json!({"role": "user", "content": text}));
     let answer = SideCall::new(&client, &llm_settings, &old_id, 1200, cancel)
         .ask(side::BTW_SYSTEM, messages, Duration::from_secs(90))
@@ -1903,9 +2022,7 @@ async fn suggest_name(
     let end = OnDrop::new({ let chat = chat.clone(); move || chat.end_turn(&Touched::default()) });
     // The snapshot leaves the locks before any await.
     let snapshot = lock(&history).snapshot();
-    let limit = lock(&chat.conversation.last_usage()).clone().and_then(|u| u.limit);
-    let context = side::conversation_context(&snapshot, side::budget_chars(limit, 64));
-    if context.is_empty() {
+    if side::conversation_context(&snapshot, side::budget_chars(None, 64)).is_empty() {
         return Err("There is nothing to name yet.".into());
     }
     // Reading a saved model touches the Keychain, so it runs on the blocking pool.
@@ -1917,7 +2034,8 @@ async fn suggest_name(
         Ok((chosen.0, client))
     })
     .await?;
-    let mut messages = context;
+    let mut messages =
+        side::conversation_context(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 64));
     messages.push(json!({"role": "user", "content": "Name this conversation."}));
     let reply = SideCall::new(&client, &llm_settings, &old_id, 1024, cancel)
         .ask(side::TITLE_SYSTEM, messages, Duration::from_secs(90))
@@ -1943,9 +2061,7 @@ async fn suggest_prompts(
     // The snapshot leaves the lock before any await.
     let history = chat.conversation.history();
     let snapshot = lock(&history).snapshot();
-    let limit = lock(&chat.conversation.last_usage()).clone().and_then(|u| u.limit);
-    let mut messages = side::conversation_context(&snapshot, side::budget_chars(limit, 200));
-    if messages.is_empty() {
+    if side::conversation_context(&snapshot, side::budget_chars(None, 200)).is_empty() {
         return Ok(Vec::new());
     }
     // Reading a saved model touches the Keychain, so it runs on the blocking pool.
@@ -1957,6 +2073,8 @@ async fn suggest_prompts(
         Ok((chosen.0, client))
     })
     .await?;
+    let mut messages =
+        side::conversation_context(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 200));
     messages.push(json!({"role": "user", "content": "Suggest the next messages I might send."}));
     let reply = SideCall::new(&client, &llm_settings, &old_id, 200, Arc::new(TurnCancel::new()))
         .ask(side::SUGGEST_SYSTEM, messages, Duration::from_secs(20))
@@ -2001,7 +2119,7 @@ async fn compact_conversation(
     })
     .await?;
     let old_title = old_title.unwrap_or_else(|| conversations::derive_title(&snapshot));
-    let input = side::summarizer_input(&snapshot, side::budget_chars(llm_settings.context_limit, 1024));
+    let input = side::summarizer_input(&snapshot, side::budget_chars(effective_limit_for(&chat, &llm_settings), 1024));
     let request = format!(
         "Summarize this conversation for context compaction: goals, decisions, files/commands touched, current state, open questions.\n\n{input}"
     );
@@ -2042,7 +2160,7 @@ async fn compact_conversation(
     {
         let _turn = lock(&chat.turn_cancel);
         chat.conversation.adopt(new_id.clone(), seeded, current_todos);
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         chat.conversation.set_last_usage(None);
     }
     drop(end);
@@ -2099,6 +2217,37 @@ async fn retry_compaction(
     Ok(())
 }
 
+/// Best-effort redactor for a fork or an OS notification: the active model's known secrets when a model is configured,
+/// else only the credential-shaped patterns. Reading settings touches the Keychain, so callers run this on the blocking pool.
+fn fork_redactor(service: Option<&SettingsService>, conversation_id: &str) -> Redactor {
+    choose_llm(service)
+        .ok()
+        .flatten()
+        .map(|(llm, _)| llm.redactor(conversation_id))
+        .unwrap_or_else(|| Redactor::new(Vec::new()))
+}
+
+/// Redacts text shown outside the app (OS notification bodies) with the best-effort active redactor. Pure, so the
+/// known-secret scrubbing and the fallback with no model are unit-testable without a chat.
+fn redact_notification_text_with(service: Option<&SettingsService>, conversation_id: &str, text: &str) -> String {
+    fork_redactor(service, conversation_id).redact(text)
+}
+
+/// Redacts a notification body before the frontend hands it to the OS: tool arguments and approval text can carry a
+/// secret that the model/disk redactor never sees. A missing chat uses an empty conversation id (no resolved headers),
+/// so the credential-shaped patterns still apply.
+#[tauri::command]
+async fn redact_notification_text(
+    chat_id: String,
+    text: String,
+    chats: State<'_, ChatReg>,
+    settings: State<'_, SettingsState>,
+) -> Result<String, String> {
+    let conversation_id = chats.get(&chat_id).map(|chat| chat.conversation.id()).unwrap_or_default();
+    let service = settings.0.clone();
+    blocking(move || Ok(redact_notification_text_with(service.as_deref(), &conversation_id, &text))).await
+}
+
 /// Forks the live conversation: the same messages, todos and context usage under a new id, with the old
 /// conversation's attachment files copied. No model call, so no model needs to be configured. The old conversation
 /// stays untouched. Refused while busy, and when the history has no user message yet.
@@ -2108,6 +2257,7 @@ async fn fork_conversation(
     reg: State<'_, Reg>,
     chats: State<'_, ChatReg>,
     persist: State<'_, PersistState>,
+    settings: State<'_, SettingsState>,
 ) -> Result<LoadedConversation, String> {
     // The save records the terminal's directory, so the chat's default terminal is needed too.
     let (chat, tab) = chat_and_default(&reg, &chats, &chat_id)?;
@@ -2133,6 +2283,11 @@ async fn fork_conversation(
     let copier = store.clone();
     let (from, to) = (old_id.clone(), new_id.clone());
     blocking(move || copier.conversations.attachments().copy_conversation(&from, &to).map_err(io_err)).await?;
+    // Reading the active model touches the Keychain, so it runs on the blocking pool. A missing model or a settings
+    // read failure only drops the known secrets; credential-shaped patterns still apply and the fork still succeeds.
+    let service = settings.0.clone();
+    let redactor_id = old_id.clone();
+    let redactor = blocking(move || Ok(fork_redactor(service.as_deref(), &redactor_id))).await?;
     let cwd = tab.as_ref().and_then(|tab| tab.session.cwd()).map(|c| (c.host, c.path));
     let saver = store.clone();
     let saver_id = new_id.clone();
@@ -2142,9 +2297,6 @@ async fn fork_conversation(
     let remember = remembers_last(&chat.id);
     let title = side::suffixed_title(&old_title, " (fork)");
     let saved_title = blocking(move || {
-        // No model is configured for a fork, so nothing secret is known: the credential-shaped patterns still apply,
-        // and anything already stored was scrubbed when it was first saved.
-        let redactor = Redactor::new(Vec::new());
         let save = SideSave {
             id: saver_id.clone(),
             messages: saver_messages,
@@ -2166,7 +2318,7 @@ async fn fork_conversation(
     {
         let _turn = lock(&chat.turn_cancel);
         chat.conversation.adopt(new_id.clone(), History::from_messages(snapshot.clone()), current_todos);
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         chat.conversation.set_last_usage(out_context.clone());
     }
     drop(end);
@@ -2181,10 +2333,10 @@ fn export_conversation(chat_id: String, chats: State<'_, ChatReg>) -> Result<Str
     Ok(export::markdown(&lock(&chat.conversation.history()).snapshot()))
 }
 
-/// What a delete reports: whether a live conversation was among those deleted and was reset to a new one.
+/// What a delete reports: the ids of the chats whose live conversation was reset to a new one.
 #[derive(Serialize)]
 struct DeleteResult {
-    deleted_live: bool,
+    reset_chats: Vec<String>,
 }
 
 /// Deletes saved conversations (`target`: one id, or `None`: all of them) and resets the live conversations that
@@ -2192,9 +2344,9 @@ struct DeleteResult {
 /// the busy check to the end of the reset, as `begin_turn` and `new_conversation` do, so no turn starts in between.
 /// `chats` must be in lock order (see `in_lock_order`).
 /// A reset live conversation gets a new id, so a later save cannot write a deleted conversation back. The reset
-/// happens even when the file deletion fails part way, for the same reason. Returns whether a live conversation was
+/// happens even when the file deletion fails part way, for the same reason. Returns the ids of the chats that were
 /// reset.
-fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> Result<bool, String> {
+fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> Result<Vec<String>, String> {
     let _turns: Vec<_> = chats.iter().map(|chat| lock(&chat.turn_cancel)).collect();
     if chats.iter().any(|chat| chat.agent_busy.load(Ordering::SeqCst)) {
         return Err(BUSY_REFUSAL.into());
@@ -2203,12 +2355,12 @@ fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> R
         Some(id) => store.conversations.delete(id),
         None => store.conversations.delete_all(),
     };
-    let mut reset = false;
+    let mut reset = Vec::new();
     for chat in chats {
         if target.is_none_or(|id| chat.conversation.id() == id) {
             chat.conversation.reset().map_err(io_err)?;
-            chat.approvals.set_auto_approve(false, LOCAL_KEY);
-            reset = true;
+            chat.approvals.set_auto_approve(false, AutoScope::default());
+            reset.push(chat.id.clone());
         }
     }
     deleted.map_err(|e| e.to_string())?;
@@ -2220,9 +2372,9 @@ fn delete_saved(chats: &[Arc<Chat>], store: &Persist, target: Option<&str>) -> R
 }
 
 /// Deletes a saved conversation. Deleting one that does not exist is not an error. When the deleted conversation is the
-/// live one, the live conversation is reset (see `delete_saved`) and the remembered last conversation is forgotten.
-/// Otherwise, when it was the remembered last conversation, that is forgotten too. A failure to forget is logged, not
-/// returned. Refused while the agent is working.
+/// live one, the live conversation is reset (see `delete_saved`). The remembered last conversation is forgotten if it is
+/// the deleted one, whether or not a live conversation was reset. A failure to forget is logged, not returned. Refused
+/// while the agent is working.
 #[tauri::command]
 async fn delete_conversation(
     id: String,
@@ -2232,16 +2384,11 @@ async fn delete_conversation(
     let store = persist.get()?;
     let chats = in_lock_order(chats.snapshot());
     blocking(move || {
-        let deleted_live = delete_saved(&chats, &store, Some(&id))?;
-        let remembered = if deleted_live {
-            store.forget_last().map(|_| ())
-        } else {
-            store.forget_if_last(&id).map(|_| ())
-        };
-        if let Err(e) = remembered {
+        let reset_chats = delete_saved(&chats, &store, Some(&id))?;
+        if let Err(e) = store.forget_if_last(&id).map(|_| ()) {
             eprintln!("watt: the last conversation was not forgotten ({e})");
         }
-        Ok(DeleteResult { deleted_live })
+        Ok(DeleteResult { reset_chats })
     })
     .await
 }
@@ -2267,11 +2414,11 @@ async fn delete_all_conversations(
     let store = persist.get()?;
     let chats = in_lock_order(chats.snapshot());
     blocking(move || {
-        let deleted_live = delete_saved(&chats, &store, None)?;
+        let reset_chats = delete_saved(&chats, &store, None)?;
         if let Err(e) = store.forget_last() {
             eprintln!("watt: the last conversation was not forgotten ({e})");
         }
-        Ok(DeleteResult { deleted_live })
+        Ok(DeleteResult { reset_chats })
     })
     .await
 }
@@ -2684,6 +2831,7 @@ pub fn run() {
             set_skills_settings,
             answer_integration,
             answer_questions,
+            redact_notification_text,
             test_approval,
             approval_builtin_deny,
             provider_presets,
@@ -2891,22 +3039,27 @@ mod tests {
         let tmp = core::settings::test_support::TempDir::new();
         let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
         let chat = Chat::new("main").unwrap();
+        let scope = AutoScope { tab: 3, level: LOCAL_KEY };
         let old_id = chat.conversation.id();
-        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
+        change_conversation_approval(&chat, Some(scope), Some(&store), true).unwrap();
         assert!(chat.approvals.auto_approve());
         assert!(store.ui.load().unwrap().bypass_conversations.contains(&old_id));
         chat.conversation.reset().unwrap();
-        chat.approvals.set_auto_approve(false, LOCAL_KEY);
+        chat.approvals.set_auto_approve(false, AutoScope::default());
         assert!(!store.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()));
         assert!(store.ui.load().unwrap().bypass_conversations.contains(&old_id));
         let reopened = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
-        restore_conversation_approval(&chat, reopened.ui.load().unwrap().bypass_conversations.contains(&old_id));
-        assert_eq!(chat.approvals.auto_state(LOCAL_KEY), AutoState::On);
-        assert_eq!(chat.approvals.auto_state(LOCAL_KEY + 1), AutoState::Suspended);
-        restore_conversation_approval(&chat, reopened.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()));
+        restore_conversation_approval(&chat, Some(scope), reopened.ui.load().unwrap().bypass_conversations.contains(&old_id));
+        assert_eq!(chat.approvals.auto_state(scope), AutoState::On);
+        assert_eq!(chat.approvals.auto_state(AutoScope { tab: scope.tab, level: LOCAL_KEY + 1 }), AutoState::Suspended);
+        restore_conversation_approval(
+            &chat,
+            Some(scope),
+            reopened.ui.load().unwrap().bypass_conversations.contains(&chat.conversation.id()),
+        );
         assert!(!chat.approvals.auto_approve());
-        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
-        assert!(change_conversation_approval(&chat, LOCAL_KEY, None, false).is_err());
+        change_conversation_approval(&chat, Some(scope), Some(&store), true).unwrap();
+        assert!(change_conversation_approval(&chat, None, None, false).is_err());
         assert!(!chat.approvals.auto_approve());
     }
 
@@ -2915,11 +3068,156 @@ mod tests {
         let tmp = core::settings::test_support::TempDir::new();
         let store = Persist::new(&tmp.path().join("config"), &tmp.path().join("data"));
         let chat = Arc::new(Chat::new("main").unwrap());
+        let other = Arc::new(Chat::new("c1").unwrap());
         let id = chat.conversation.id();
-        change_conversation_approval(&chat, LOCAL_KEY, Some(&store), true).unwrap();
-        assert!(delete_saved(std::slice::from_ref(&chat), &store, Some(&id)).unwrap());
+        let other_id = other.conversation.id();
+        change_conversation_approval(&chat, Some(AutoScope { tab: 3, level: LOCAL_KEY }), Some(&store), true).unwrap();
+        let chats = in_lock_order(vec![chat.clone(), other.clone()]);
+        assert_eq!(delete_saved(&chats, &store, Some(&id)).unwrap(), vec!["main".to_string()]);
+        assert_ne!(chat.conversation.id(), id, "the deleted chat was reset");
+        assert_eq!(other.conversation.id(), other_id, "a chat that did not hold the id was left alone");
         assert!(!chat.approvals.auto_approve());
         assert!(!store.ui.load().unwrap().bypass_conversations.contains(&id));
+    }
+
+    #[test]
+    fn active_terminal_is_used_only_when_it_belongs_to_the_chat() {
+        let fake = |id: &'static str, owner: Option<&'static str>| Arc::new((id, owner));
+        let tabs = vec![
+            fake("t1", Some("main")),
+            fake("t2", Some("main")),
+            fake("t3", Some("c1")),
+            fake("t4", None),
+        ];
+        let find = |chat_id: &str, session_id: &str| {
+            tab_in_chat(tabs.clone(), chat_id, session_id, |t| t.0, |t| t.1.map(str::to_string))
+                .map(|t| t.0)
+        };
+        assert_eq!(find("main", "t2"), Some("t2"));
+        assert_eq!(find("main", "t3"), None, "another chat's active tab is ignored");
+        assert_eq!(find("main", "t4"), None, "an unowned tab is ignored");
+        assert_eq!(find("main", "missing"), None);
+        assert_eq!(find("c1", "t3"), Some("t3"));
+    }
+
+    #[test]
+    fn restart_start_dir_uses_an_existing_local_directory_only() {
+        let tmp = core::settings::test_support::TempDir::new();
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        let host = local_host().to_string();
+        let local = |host: String| Cwd { host, path: tmp.path().display().to_string() };
+        assert_eq!(restart_start_dir(Some(&local(host.clone()))), Some(tmp.path().to_path_buf()));
+        assert_eq!(restart_start_dir(Some(&local("localhost".into()))), Some(tmp.path().to_path_buf()));
+        assert_eq!(restart_start_dir(Some(&local(String::new()))), Some(tmp.path().to_path_buf()));
+        assert_eq!(restart_start_dir(Some(&local("remote-box".into()))), None, "a remote cwd stays out");
+        assert_eq!(restart_start_dir(Some(&Cwd { host, path: tmp.path().join("gone").display().to_string() })), None);
+        assert_eq!(restart_start_dir(None), None);
+    }
+
+    #[test]
+    fn effective_limit_for_sides_uses_the_smaller_of_configured_and_learned() {
+        let chat = Chat::new("main").unwrap();
+        let settings = |url: &str, context_limit| LlmSettings {
+            chat_url: url.into(),
+            api_key: String::new(),
+            model: "model".into(),
+            headers: Vec::new(),
+            stream: false,
+            max_tokens: None,
+            context_limit,
+            extra: None,
+        };
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", None)), None);
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", Some(100_000))), Some(100_000));
+        chat.conversation.learned_limits().lock().unwrap().insert(agent_loop::model_key("https://a.test", "model"), 4_000);
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", None)), Some(4_000));
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", Some(100_000))), Some(4_000));
+        assert_eq!(effective_limit_for(&chat, &settings("https://a.test", Some(2_000))), Some(2_000));
+        assert_eq!(effective_limit_for(&chat, &settings("https://b.test", None)), None, "another endpoint has no learned limit");
+    }
+
+    #[test]
+    fn fork_redactor_scrubs_active_secrets_in_the_saved_fork() {
+        use crate::core::settings::secrets::{MemoryStore, Secrets};
+        use crate::core::settings::{HeaderEntry, Model, ModelSource, Provider, save as save_settings};
+        use std::collections::BTreeMap;
+
+        const KEY: &str = "DUMMY-fork-api-key-0123456789abcdef";
+        const HEADER: &str = "DUMMY-fork-header-fedcba9876543210";
+
+        let tmp = core::settings::test_support::TempDir::new();
+        let config = tmp.path().join("config");
+        let settings = crate::core::settings::Settings {
+            providers: vec![Provider {
+                id: "acme".into(),
+                name: "Acme".into(),
+                chat_url: "https://api.acme.test/v1/chat/completions".into(),
+                models_url: None,
+                headers: vec![HeaderEntry {
+                    name: "X-Lab".into(),
+                    value: String::new(),
+                    secret: true,
+                    previous_name: None,
+                }],
+                stream: false,
+                max_tokens: None,
+                models: vec![Model {
+                    id: "big".into(),
+                    context_limit: None,
+                    provider_context: None,
+                    vision: None,
+                    source: ModelSource::Custom,
+                    variants: Vec::new(),
+                    sampling: Default::default(),
+                }],
+            }],
+            default_model: Some(ModelRef { provider_id: "acme".into(), model_id: "big".into(), variant: None }),
+            ..crate::core::settings::Settings::default()
+        };
+        save_settings(&config, &settings).unwrap();
+        let mut blob = BTreeMap::new();
+        blob.insert("provider.acme.api_key", KEY);
+        blob.insert("provider.acme.header.x-lab", HEADER);
+        let store = MemoryStore::with_blob(&serde_json::to_string(&blob).unwrap());
+        let service = SettingsService::new(&config, Arc::new(Secrets::new(Box::new(store))));
+        let redactor = fork_redactor(Some(&service), "ses_00000000000000000000000000000000");
+        let message = json!({"role": "user", "content": format!("token {KEY} and header {HEADER}")});
+        assert!(!redactor.redact(message["content"].as_str().unwrap()).contains(KEY));
+        assert!(!redactor.redact(message["content"].as_str().unwrap()).contains(HEADER));
+
+        let persist = Persist::new(&config, &tmp.path().join("data"));
+        let meta = save_side(
+            &persist,
+            None,
+            SideSave {
+                id: "ses_00000000000000000000000000000001".into(),
+                messages: vec![message],
+                todos: Vec::new(),
+                model: Some("big".into()),
+                context: None,
+                remember: false,
+            },
+            &redactor,
+        )
+        .unwrap();
+        let saved = json!(resume(&persist, &meta.id).unwrap().history.snapshot()).to_string();
+        assert!(!saved.contains(KEY), "the active api key must not reach the fork file");
+        assert!(!saved.contains(HEADER), "a resolved header secret must not reach the fork file");
+        assert!(saved.contains("[REDACTED]"));
+
+        // The same best-effort redactor scrubs OS notification text, with or without a configured model.
+        let body = format!("run {KEY} with {HEADER} and API_KEY=sk-0123456789abcdef0123456789abcdef");
+        let redacted = redact_notification_text_with(Some(&service), "ses_00000000000000000000000000000000", &body);
+        assert!(!redacted.contains(KEY) && !redacted.contains(HEADER));
+        assert!(redacted.contains("[REDACTED:api_key]"));
+
+        // No model configured: the fallback redactor still applies credential-shaped patterns.
+        let no_model = SettingsService::new(&tmp.path().join("empty"), Arc::new(Secrets::new(Box::new(MemoryStore::default()))));
+        assert!(fork_redactor(Some(&no_model), "ses_00000000000000000000000000000000")
+            .redact("API_KEY=sk-0123456789abcdef0123456789abcdef")
+            .contains("[REDACTED:api_key]"));
+        assert!(redact_notification_text_with(Some(&no_model), "", "API_KEY=sk-0123456789abcdef0123456789abcdef")
+            .contains("[REDACTED:api_key]"));
     }
 
     #[test]
@@ -3120,8 +3418,28 @@ mod tests {
         let (chat, tab) = chat_and_default(&reg, &chats, "main").expect("a chat with no terminal is legal");
         assert_eq!(chat.id, "main");
         assert!(tab.is_none());
-        assert_eq!(top_key_of(None), LOCAL_KEY);
+        assert_eq!(active_scope(&reg, "main", None), None);
         assert!(chat_and_default(&reg, &chats, "absent").is_err(), "a missing chat is still no session");
+    }
+
+    #[test]
+    fn approval_tab_ids_are_distinct_and_bypass_stays_in_one_tab() {
+        let tab1 = next_approval_tab();
+        let tab2 = next_approval_tab();
+        assert_ne!(tab1, tab2);
+        let gate = ApprovalGate::new();
+        let scope1 = AutoScope { tab: tab1, level: LOCAL_KEY };
+        let scope2 = AutoScope { tab: tab2, level: LOCAL_KEY };
+        gate.set_auto_approve(true, scope2);
+        assert_eq!(gate.auto_state(scope1), AutoState::Suspended);
+        assert_eq!(gate.auto_state_across(scope1, false), AutoState::Suspended);
+        assert_eq!(gate.auto_state_across(scope1, true), AutoState::Suspended, "another tab never gets this bypass");
+        assert_eq!(gate.auto_state(scope2), AutoState::On);
+        assert_eq!(
+            gate.auto_state_across(AutoScope { tab: tab2, level: LOCAL_KEY + 1 }, true),
+            AutoState::On,
+            "the same tab follows across levels"
+        );
     }
 
     #[test]

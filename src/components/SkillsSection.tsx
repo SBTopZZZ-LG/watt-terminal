@@ -450,7 +450,7 @@ export function FolderSheet({
  * The Skills tab's container: reads the skills when the tab is first shown, and again on Refresh and after a save. There is no
  * polling: the folders change only when the user changes them.
  */
-export function SkillsTab({ active }: { active: boolean }) {
+export function SkillsTab({ active, locked }: { active: boolean; locked: boolean }) {
   // The shown chat's skills. The settings dialog mounts this tab fresh each time it opens, so the chat is read then.
   const chat = useContext(ActiveChatContext);
   const [view, setView] = useState<SkillsView | null>(null);
@@ -509,7 +509,7 @@ export function SkillsTab({ active }: { active: boolean }) {
       view={view}
       loadError={loadError}
       loading={loading}
-      saving={saving}
+      saving={saving || locked}
       saveError={saveError}
       onRefresh={read}
       onSave={save}

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use watt_terminal_lib::core::agent::{self, AgentCtx, AgentEvent, ApprovalGate, MockAgent, UserMessage};
 #[cfg(unix)]
-use watt_terminal_lib::core::agent::{DENIED, user_input};
+use watt_terminal_lib::core::agent::{AutoScope, DENIED, user_input};
 #[cfg(unix)]
 use watt_terminal_lib::core::approval::RegexPolicy;
 #[cfg(unix)]
@@ -593,7 +593,7 @@ fn run_request_with_auto_approve_runs_without_asking() {
     let s = start();
     wait_prompt(&s);
     let approvals = ApprovalGate::new();
-    approvals.set_auto_approve(true, 0);
+    approvals.set_auto_approve(true, AutoScope::shell(0));
     let events = turn(&s, &approvals, "please run `echo auto-cmd`");
     let text = text_of(&events);
     assert!(!has_approval(&events), "auto-approve still asked");
@@ -728,7 +728,7 @@ fn cancel_turn_ends_a_turn_waiting_in_run_command_and_keeps_its_command() {
     let s = start();
     wait_prompt(&s);
     let approvals = Arc::new(ApprovalGate::new());
-    approvals.set_auto_approve(true, 0);
+    approvals.set_auto_approve(true, AutoScope::shell(0));
     let token = Arc::new(TurnCancel::new());
     let slot = Arc::new(Mutex::new(Some(token.clone())));
     let log: Log = Arc::default();
@@ -771,7 +771,7 @@ fn tool_result_decisions_on_the_real_path() {
     assert_eq!(decision(&read), [("get_cwd".to_string(), "read", true)]);
 
     let auto = ApprovalGate::new();
-    auto.set_auto_approve(true, 0);
+    auto.set_auto_approve(true, AutoScope::shell(0));
     let events = turn(&s, &auto, "please run `echo dec-auto`");
     assert_eq!(decision(&events), [("run_command".to_string(), "auto", true)]);
 
@@ -1235,7 +1235,7 @@ fn waiting_for_input_reaches_the_agent_as_a_not_run_result() {
     wait_prompt(&s);
     let tools = SessionTools::with_input_wait(&s, Duration::from_millis(300));
     let approvals = ApprovalGate::new();
-    approvals.set_auto_approve(true, 0);
+    approvals.set_auto_approve(true, AutoScope::shell(0));
     let log: Log = Arc::default();
     let sink = log.clone();
     let emit = move |ev: AgentEvent| sink.lock().unwrap().push(ev);

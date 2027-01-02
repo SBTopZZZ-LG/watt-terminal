@@ -44,6 +44,21 @@ pub const DENIED: &str = "not_approved";
 const KEYS_USER_TOOK_OVER: &str = "the user typed into the terminal since your last write; they may have taken over: read \
      get_screen and decide. Nothing was sent. The next send_keys asks for approval again.";
 
+/// The scope approve-all was switched on in: one terminal tab and one shell level within it. `tab` is the tab's stable
+/// approval id; `level` is the shell level key (`TopLevel::key`) inside that tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutoScope {
+    pub tab: u64,
+    pub level: u64,
+}
+
+impl AutoScope {
+    /// A level-only scope for tests and fakes, which have no distinct tabs (tab 0).
+    pub fn shell(level: u64) -> Self {
+        Self { tab: 0, level }
+    }
+}
+
 /// Whether approve-all applies to the shell on top right now (see `ApprovalGate::auto_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoState {
@@ -129,9 +144,9 @@ pub struct ApprovalGate {
     /// The `ask_user` questions. Cancelled together with the approvals, so Ctrl-C, `cancel_turn`, a new shell and the
     /// cancel command all settle them as cancelled instead of leaving them waiting.
     questions: QuestionGate,
-    /// Approve-all: None when off. When on, the key of the shell level it was switched on in. It applies only while that
-    /// level is on top (see `auto_state`), so it never carries into a nested shell or back out of one unseen.
-    auto: Mutex<Option<u64>>,
+    /// Approve-all: None when off. When on, the tab and shell level it was switched on in. It applies only in that tab,
+    /// and only while that level is on top unless nested shells follow the local rules (see `auto_state`).
+    auto: Mutex<Option<AutoScope>>,
     /// What `send_keys` may do without a new card: the first write's approval and the typed line, per command.
     keys: Mutex<SendKeysMemory>,
 }
@@ -169,33 +184,37 @@ impl ApprovalGate {
         self.keys.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Switches approve-all on or off. `level` is the key of the shell on top when it is switched on. The caller takes it
+    /// Switches approve-all on or off. `scope` is the tab and shell level on top when it is switched on. The caller takes it
     /// from the session. Ignored when `on` is false.
-    pub fn set_auto_approve(&self, on: bool, level: u64) {
-        *self.auto_lock() = on.then_some(level);
+    pub fn set_auto_approve(&self, on: bool, scope: AutoScope) {
+        *self.auto_lock() = on.then_some(scope);
     }
 
-    /// True while approve-all is on, in whatever shell level it was switched on.
+    /// True while approve-all is on, in whatever tab and shell level it was switched on.
     pub fn auto_approve(&self) -> bool {
         self.auto_lock().is_some()
     }
 
-    /// Approve-all as it applies to the shell `level` (the one on top now).
-    pub fn auto_state(&self, level: u64) -> AutoState {
+    /// Approve-all as it applies to `scope` (the tab and shell level on top now): On only when equal.
+    pub fn auto_state(&self, scope: AutoScope) -> AutoState {
         match *self.auto_lock() {
             None => AutoState::Off,
-            Some(on_level) if on_level == level => AutoState::On,
+            Some(on_scope) if on_scope == scope => AutoState::On,
             Some(_) => AutoState::Suspended,
         }
     }
 
-    /// Approve-all as it applies to the shell `level`, when nested shells follow the local rules (`across_levels`): then it
-    /// is on whenever it is switched on, in whichever shell that was. Otherwise the same as `auto_state`.
-    pub fn auto_state_across(&self, level: u64, across_levels: bool) -> AutoState {
-        if across_levels && self.auto_approve() { AutoState::On } else { self.auto_state(level) }
+    /// Approve-all as it applies to `scope`, when nested shells follow the local rules (`across_levels`): then it is On
+    /// across shell levels of the SAME tab; another tab is always Suspended. Otherwise the same as `auto_state`.
+    pub fn auto_state_across(&self, scope: AutoScope, across_levels: bool) -> AutoState {
+        if across_levels && self.auto_lock().is_some_and(|on| on.tab == scope.tab) {
+            AutoState::On
+        } else {
+            self.auto_state(scope)
+        }
     }
 
-    fn auto_lock(&self) -> MutexGuard<'_, Option<u64>> {
+    fn auto_lock(&self) -> MutexGuard<'_, Option<AutoScope>> {
         self.auto.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -335,7 +354,8 @@ pub enum AgentEvent {
         level: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         location: Option<String>,
-        /// The terminal the command runs in, when the chat has two or more (see `AgentTools::terminal_id`). Left out otherwise.
+        /// The terminal the command runs in (see `AgentTools::approval_terminal`). Absent only when the call has no
+        /// terminal (for example, a chat with no terminal or a fake without one).
         #[serde(skip_serializing_if = "Option::is_none")]
         terminal: Option<String>,
     },
@@ -680,7 +700,7 @@ impl<'a> AgentCtx<'a> {
     /// top (or is switched on in another shell and suspended here), else the saved rules, else manual.
     pub fn approval_mode(&self) -> RunApproval {
         let top = self.tools.top_level();
-        match self.approvals.auto_state_across(top.key, self.rules.follow_local_in_nested) {
+        match self.approvals.auto_state_across(top.approval, self.rules.follow_local_in_nested) {
             AutoState::On => RunApproval::ApproveAll,
             AutoState::Suspended => RunApproval::ApproveAllSuspended,
             AutoState::Off if self.policy.uses_rules() => RunApproval::Rules,
@@ -757,7 +777,7 @@ impl<'a> AgentCtx<'a> {
         preview: impl FnOnce(Place<'_>) -> Result<String, String>,
         apply: impl FnOnce(Place<'_>) -> Result<String, String>,
     ) -> (&'static str, Option<&'static str>, Result<Value, String>) {
-        let verdict = match self.approvals.auto_state_across(target.top.key, self.rules.follow_local_in_nested) {
+        let verdict = match self.approvals.auto_state_across(target.top.approval, self.rules.follow_local_in_nested) {
             AutoState::On => Verdict::Auto(Reason::ApproveAll),
             AutoState::Suspended => Verdict::Ask(Reason::ApproveAllSuspended),
             AutoState::Off => self.policy.decide(name, args, self.policy_nested(&target.top)),
@@ -837,7 +857,7 @@ impl<'a> AgentCtx<'a> {
             return ("read", None, run(args));
         }
         let top = self.tools.top_level();
-        let reason = match self.approvals.auto_state_across(top.key, self.rules.follow_local_in_nested) {
+        let reason = match self.approvals.auto_state_across(top.approval, self.rules.follow_local_in_nested) {
             AutoState::On => {
                 let result = run(args);
                 return (if result.is_ok() { "auto" } else { "refused" }, Some(Reason::ApproveAll.code()), result);
@@ -856,7 +876,7 @@ impl<'a> AgentCtx<'a> {
                 reason: Some(reason.code()),
                 level: top.key,
                 location: top.location.clone(),
-                terminal: self.tools.terminal_id(),
+                terminal: self.tools.approval_terminal(),
             })
         });
         if !approved {
@@ -1028,7 +1048,7 @@ impl<'a> AgentCtx<'a> {
                         reason: Some(reason.code()),
                         level: top.key,
                         location: top.location.clone(),
-                        terminal: self.tools.terminal_id(),
+                        terminal: self.tools.approval_terminal(),
                     })
                 });
                 if !approved {
@@ -1065,11 +1085,7 @@ impl<'a> AgentCtx<'a> {
             foreground::classify(&target.command).kind,
             ForegroundKind::Ssh | ForegroundKind::Shell | ForegroundKind::Su | ForegroundKind::ContainerExec
         ) || foreground::looks_like_shell_prompt(&self.tools.get_screen().rows);
-        let approve_all = if shell_like {
-            follow && self.approvals.auto_approve()
-        } else {
-            self.approvals.auto_state_across(top.key, follow) == AutoState::On
-        };
+        let approve_all = self.approvals.auto_state_across(top.approval, follow) == AutoState::On;
         let (call, next_line) = match target.record {
             Some(record) => {
                 let mut memory = self.approvals.send_keys_memory();
@@ -1120,7 +1136,7 @@ impl<'a> AgentCtx<'a> {
                         reason: Some(reason.code()),
                         level: top.key,
                         location: top.location.clone(),
-                        terminal: self.tools.terminal_id(),
+                        terminal: self.tools.approval_terminal(),
                     })
                 });
                 if !approved {
@@ -1160,7 +1176,7 @@ impl<'a> AgentCtx<'a> {
     /// The verdict for a run_command. Approve-all decides it while it applies to the shell on top, and asks (suspended)
     /// while it was switched on in another shell. Otherwise the policy decides, and a nested shell is told so.
     fn run_command_verdict(&self, top: &TopLevel, args: &Value) -> Verdict {
-        match self.approvals.auto_state_across(top.key, self.rules.follow_local_in_nested) {
+        match self.approvals.auto_state_across(top.approval, self.rules.follow_local_in_nested) {
             AutoState::On => Verdict::Auto(Reason::ApproveAll),
             AutoState::Suspended => Verdict::Ask(Reason::ApproveAllSuspended),
             AutoState::Off => self.policy.decide("run_command", args, self.policy_nested(top)),
@@ -1259,7 +1275,7 @@ impl<'a> AgentCtx<'a> {
                 Err(format!("tool disabled: `{name}` is turned off (Settings > MCP, or the MCP servers button next to the message box)")),
             );
         }
-        let verdict = match self.approvals.auto_state_across(top.key, self.rules.follow_local_in_nested) {
+        let verdict = match self.approvals.auto_state_across(top.approval, self.rules.follow_local_in_nested) {
             AutoState::On => Verdict::Auto(Reason::ApproveAll),
             AutoState::Suspended => Verdict::Ask(Reason::ApproveAllSuspended),
             AutoState::Off if approval == ExternalApproval::Auto => Verdict::Auto(Reason::ExternalTool),
@@ -1282,7 +1298,7 @@ impl<'a> AgentCtx<'a> {
                         reason: Some(reason.code()),
                         level: top.key,
                         location: top.location.clone(),
-                        terminal: self.tools.terminal_id(),
+                        terminal: self.tools.approval_terminal(),
                     })
                 });
                 if !approved {
@@ -1578,7 +1594,7 @@ mod tests {
 
     /// A nested shell on top, as the session reports it: its key and the command that started it.
     fn nested(key: u64, label: &str) -> TopLevel {
-        TopLevel { key, location: Some(label.to_string()), ..TopLevel::default() }
+        TopLevel { key, approval: AutoScope::shell(key), location: Some(label.to_string()), ..TopLevel::default() }
     }
 
     impl AgentTools for Recorder {
@@ -1914,7 +1930,7 @@ mod tests {
     fn a_run_that_cleared_typed_text_emits_one_notice() {
         let tools = Recorder { typed_cleared: true, ..Default::default() };
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit);
@@ -1935,7 +1951,7 @@ mod tests {
     fn decision_is_auto_when_auto_approve_skips_the_card() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit);
@@ -1978,7 +1994,7 @@ mod tests {
         // Auto-approve skipped the card, then the tool refused: the user never saw it, so it is "refused".
         let tools = Recorder { call_error: Some("shell is busy".into()), ..Default::default() };
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let ctx = AgentCtx::new(&tools, &gate, &emit);
         let err = ctx.call_tool("run_command", json!({"command": "pwd"})).expect_err("tool error");
         assert!(!err.starts_with(DENIED), "{err}");
@@ -2079,7 +2095,7 @@ mod tests {
     fn agent_control_sits_between_an_approved_shell_call_and_its_result() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit);
@@ -2219,6 +2235,7 @@ mod tests {
     #[test]
     fn an_enter_in_an_unintegrated_shell_asks_every_time_and_approve_all_follows_the_rules() {
         let tools = Recorder::default();
+        tools.set_top(nested(1, "ssh ubuntu@lidia"));
         *tools.keys_target.lock().unwrap() = target(7, "ssh ubuntu@lidia");
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
         let log = Mutex::new(Vec::new());
@@ -2227,7 +2244,7 @@ mod tests {
         let enter = |text: &str| json!({"text": text, "keys": ["Enter"]});
         assert!(ctx.call_tool("send_keys", enter("echo hi")).is_ok());
         assert!(ctx.call_tool("send_keys", enter("echo two")).is_ok());
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         assert!(ctx.call_tool("send_keys", enter("echo three")).is_ok(), "approve-all without follow still asks");
         let follow = AgentCtx::new(&tools, &gate, &emit).with_rules(TurnRules { follow_local_in_nested: true, ..TurnRules::default() });
         assert!(follow.call_tool("send_keys", enter("echo four")).is_ok());
@@ -2417,7 +2434,7 @@ mod tests {
         let tools = Recorder::default();
         *tools.keys_target.lock().unwrap() = Some(SendTarget { record: Some(7), command: "cat".into() });
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         // No rules: the policy would ask for everything, and the gate would refuse the pipe.
         let policy = regex_policy(&[]);
         let log = Mutex::new(Vec::new());
@@ -2546,7 +2563,7 @@ mod tests {
     fn a_local_call_is_bound_to_the_local_level() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let emit = |_: AgentEvent| {};
         let ctx = AgentCtx::new(&tools, &gate, &emit);
         assert!(ctx.call_tool("run_command", json!({"command": "pwd"})).is_ok());
@@ -2559,7 +2576,7 @@ mod tests {
     fn approve_all_is_suspended_in_a_nested_shell_and_resumes_after_the_pop() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit);
@@ -2587,10 +2604,10 @@ mod tests {
         let tools = Recorder::default();
         tools.set_top(nested(1, "ssh a"));
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 1);
-        assert_eq!(gate.auto_state(1), AutoState::On);
-        assert_eq!(gate.auto_state(2), AutoState::Suspended, "a new level with a new key");
-        assert_eq!(gate.auto_state(0), AutoState::Suspended);
+        gate.set_auto_approve(true, AutoScope::shell(1));
+        assert_eq!(gate.auto_state(AutoScope::shell(1)), AutoState::On);
+        assert_eq!(gate.auto_state(AutoScope::shell(2)), AutoState::Suspended, "a new level with a new key");
+        assert_eq!(gate.auto_state(AutoScope::shell(0)), AutoState::Suspended);
 
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
@@ -2605,8 +2622,46 @@ mod tests {
                 ("run_command".to_string(), "denied", Some("approve_all_suspended")),
             ]
         );
-        gate.set_auto_approve(false, 0);
-        assert_eq!(gate.auto_state(1), AutoState::Off);
+        gate.set_auto_approve(false, AutoScope::shell(0));
+        assert_eq!(gate.auto_state(AutoScope::shell(1)), AutoState::Off);
+    }
+
+    /// Bypass belongs to one terminal tab. Another tab is Off before any bypass and Suspended after (with or without
+    /// `follow`); inside the owning tab, nested shell levels are On only with `follow`.
+    #[test]
+    fn approve_all_is_scoped_to_one_terminal_tab() {
+        let tab1 = AutoScope { tab: 1, level: 0 };
+        let tab2 = AutoScope { tab: 2, level: 0 };
+        let tab2_nested = AutoScope { tab: 2, level: 1 };
+        let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
+        assert_eq!(gate.auto_state(tab1), AutoState::Off);
+        assert_eq!(gate.auto_state_across(tab1, true), AutoState::Off);
+
+        gate.set_auto_approve(true, tab2);
+        assert_eq!(gate.auto_state(tab2), AutoState::On);
+        assert_eq!(gate.auto_state_across(tab2, false), AutoState::On);
+        assert_eq!(gate.auto_state_across(tab2_nested, false), AutoState::Suspended);
+        assert_eq!(gate.auto_state_across(tab2_nested, true), AutoState::On);
+        assert_eq!(gate.auto_state(tab1), AutoState::Suspended);
+        assert_eq!(gate.auto_state_across(tab1, false), AutoState::Suspended);
+        assert_eq!(gate.auto_state_across(tab1, true), AutoState::Suspended);
+    }
+
+    /// Tool calls read the terminal's approval tab from `TopLevel.approval`, not from the shared shell level key.
+    #[test]
+    fn a_call_in_another_tab_does_not_get_this_tabs_bypass() {
+        let tools = Recorder::default();
+        tools.set_top(TopLevel { approval: AutoScope { tab: 2, level: 0 }, ..TopLevel::default() });
+        let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
+        gate.set_auto_approve(true, AutoScope { tab: 1, level: 0 });
+        let log = Mutex::new(Vec::new());
+        let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
+        let ctx = AgentCtx::new(&tools, &gate, &emit);
+        assert!(ctx.call_tool("run_command", json!({"command": "pwd"})).is_err(), "the other tab asks");
+        assert_eq!(reasons(&log), [("run_command".to_string(), "denied", Some("approve_all_suspended"))]);
+        gate.set_auto_approve(true, AutoScope { tab: 2, level: 0 });
+        assert!(ctx.call_tool("run_command", json!({"command": "pwd"})).is_ok(), "the owning tab runs without a card");
+        assert_eq!(reasons(&log)[1], ("run_command".to_string(), "auto", Some("approve_all")));
     }
 
     /// A regex allow rule runs a command on the local shell, and asks with `nested_level` in a nested one. The rule's
@@ -2810,9 +2865,9 @@ mod tests {
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
         let emit = |_: AgentEvent| {};
         assert_eq!(AgentCtx::new(&tools, &gate, &emit).approval_mode(), RunApproval::Manual);
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         assert_eq!(AgentCtx::new(&tools, &gate, &emit).approval_mode(), RunApproval::ApproveAll);
-        gate.set_auto_approve(true, 1);
+        gate.set_auto_approve(true, AutoScope::shell(1));
         assert_eq!(AgentCtx::new(&tools, &gate, &emit).approval_mode(), RunApproval::ApproveAllSuspended);
         // A policy that uses the saved rules (any policy but the manual one) reads as rules.
         struct Rules;
@@ -2831,7 +2886,7 @@ mod tests {
     fn approve_all_does_not_integrate_a_shell() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| {
             if let AgentEvent::Integration { call_id, phase: "asking", .. } = &ev {
@@ -2976,7 +3031,7 @@ mod tests {
     fn approve_all_carries_into_a_nested_shell_when_nested_follows_local() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         tools.set_top(nested(1, "ssh h"));
@@ -3251,7 +3306,7 @@ mod tests {
         let tools = Recorder::default();
         let cancel = TurnCancel::new();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit).with_external_tools(&host, &cancel);
@@ -3316,7 +3371,7 @@ mod tests {
     fn approve_all_writes_inside_the_root_without_a_card() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit);
@@ -3390,7 +3445,7 @@ mod tests {
         let tools = Recorder::default();
         let cancel = TurnCancel::new();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit).with_external_tools(&host, &cancel);
@@ -3407,7 +3462,7 @@ mod tests {
         let tools = Recorder::default();
         let cancel = TurnCancel::new();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit).with_external_tools(&host, &cancel);
@@ -3442,7 +3497,7 @@ mod tests {
         let checked = |_: &Value| Ok(Checked { builtin: true, ..skill_checked("watt", SkillLevel::Ask) });
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         tools.set_top(nested(1, "ssh h"));
         let log = Mutex::new(Vec::new());
         let emit = answering(&gate, &log, false);
@@ -3562,7 +3617,7 @@ mod tests {
     fn approve_all_loads_an_ask_skill_without_a_card() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         let log = Mutex::new(Vec::new());
         let emit = |ev: AgentEvent| log.lock().unwrap().push(ev);
         let ctx = AgentCtx::new(&tools, &gate, &emit);
@@ -3577,7 +3632,7 @@ mod tests {
     fn approve_all_in_another_shell_makes_every_skill_ask_here() {
         let tools = Recorder::default();
         let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
-        gate.set_auto_approve(true, 0);
+        gate.set_auto_approve(true, AutoScope::shell(0));
         tools.set_top(nested(1, "ssh h"));
         let log = Mutex::new(Vec::new());
         let emit = answering(&gate, &log, true);

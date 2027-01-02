@@ -18,11 +18,25 @@ describe('fullscreen Escape', () => {
       expect(selector).toContain('[role="dialog"]');
       expect(selector).toContain('.chat-find');
       expect(selector).toContain('[aria-controls="command-menu"]');
+      expect(selector).toContain('.context-menu');
+      expect(selector).toContain('.bar-mcp');
+      expect(selector).toContain('.context-meter-wrap');
       return {} as Element;
     } };
     expect(fullscreenEscape(escape, target)).toBe(false);
     expect(fullscreenEscape({ ...escape, defaultPrevented: true }, null)).toBe(false);
     expect(fullscreenEscape({ ...escape, key: 'Enter' }, null)).toBe(false);
+  });
+  it('leaves Escape to the context menu, MCP panel and context meter panel while they are open', () => {
+    // Each exclusion is a class on an overlay root; `closest` matches any selector in the comma-separated list.
+    const target = (cls: string | null) => ({
+      closest: (selector: string) =>
+        cls === null ? null : selector.split(', ').some((part) => part === `.${cls}`) ? ({ className: cls } as Element) : null,
+    });
+    for (const cls of ['context-menu', 'bar-mcp', 'context-meter-wrap']) {
+      expect(fullscreenEscape(escape, target(cls))).toBe(false);
+    }
+    expect(fullscreenEscape(escape, target('chat-body'))).toBe(true);
   });
   it('does not interrupt IME composition, including the legacy keyCode', () => {
     expect(fullscreenEscape({ ...escape, isComposing: true }, null)).toBe(false);

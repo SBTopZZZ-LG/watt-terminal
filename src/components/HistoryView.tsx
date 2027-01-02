@@ -344,9 +344,9 @@ interface HistoryViewProps {
    * shows the chat, and the view unmounts).
    */
   onOpen(id: string): Promise<string | null>;
-  /** The live conversation was deleted: the caller resets the chat, since the backend started a new one. */
-  onLiveDeleted(): void;
-  /** A delete went through: one conversation's id, or 'all'. Called before onLiveDeleted. The caller forgets what it kept for them. */
+  /** A delete reset the live conversation of one or more chats: the caller resets those chats to match the backend. */
+  onChatsReset(resetChats: string[]): void;
+  /** A delete went through: one conversation's id, or 'all'. Called before onChatsReset. The caller forgets what it kept for them. */
   onDeleted?(id: string | 'all'): void;
   onClose(): void;
 }
@@ -363,7 +363,7 @@ function focusFilterIfLost() {
  * The History view with its state: the list (loaded on mount, so each visit refreshes it), the filter, the collapsed groups,
  * the pending delete, and the open and delete calls. Failures are shown in the view and never block the chat.
  */
-export function HistoryView({ currentId, busy, groupBy, onGroupBy, onOpen, onLiveDeleted, onDeleted, onClose }: HistoryViewProps) {
+export function HistoryView({ currentId, busy, groupBy, onGroupBy, onOpen, onChatsReset, onDeleted, onClose }: HistoryViewProps) {
   const [load, setLoad] = useState<LoadState>({ kind: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState('');
@@ -424,8 +424,8 @@ export function HistoryView({ currentId, busy, groupBy, onGroupBy, onOpen, onLiv
   const removeMetas = (keep: (m: ConversationMeta) => boolean) =>
     setLoad((s) => (s.kind === 'ready' ? { ...s, metas: s.metas.filter(keep) } : s));
 
-  // A refused delete (the agent is busy) shows its reason and changes nothing. A delete that reset the live conversation
-  // tells the caller, which resets the chat to match the backend.
+  // A refused delete (the agent is busy) shows its reason and changes nothing. A delete passes the chats whose live
+  // conversation was reset to the caller, which resets those chats to match the backend.
   const deleteOne = (id: string) => {
     setConfirm(null);
     setActionError(null);
@@ -433,8 +433,8 @@ export function HistoryView({ currentId, busy, groupBy, onGroupBy, onOpen, onLiv
       (result) => {
         removeMetas((m) => m.id !== id);
         onDeleted?.(id);
-        if (result.deleted_live) {
-          onLiveDeleted();
+        if (result.reset_chats.length > 0) {
+          onChatsReset(result.reset_chats);
         }
         focusFilterIfLost();
       },
@@ -452,8 +452,8 @@ export function HistoryView({ currentId, busy, groupBy, onGroupBy, onOpen, onLiv
       (result) => {
         removeMetas(() => false);
         onDeleted?.('all');
-        if (result.deleted_live) {
-          onLiveDeleted();
+        if (result.reset_chats.length > 0) {
+          onChatsReset(result.reset_chats);
         }
         focusFilterIfLost();
       },

@@ -114,7 +114,7 @@ fn start_inner_rc(hook: Option<Hook>, histfile: Option<PathBuf>, extra_rc: &str)
     }
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let id = format!("t{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
-    let cfg = SpawnConfig { rows: 30, cols: 120, real_zdotdir: Some(home.clone()), histfile };
+    let cfg = SpawnConfig { rows: 30, cols: 120, real_zdotdir: Some(home.clone()), histfile, start_dir: None };
     let session = Arc::new(Session::spawn(&id, cfg, Box::new(ChanSink(tx))).expect("spawn session"));
     let weak: Weak<Session> = Arc::downgrade(&session);
     thread::spawn(move || {

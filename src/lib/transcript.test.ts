@@ -256,13 +256,15 @@ describe('transcriptReducer: local actions', () => {
     expect(t.items[1]).toMatchObject({ kind: 'approval', location: null });
   });
 
-  it('an approval card carries the title of its terminal when the caller gives one; without it there is no terminal field', () => {
+  it('an approval card carries its terminal title, including for a single-terminal chat; no terminal field when the caller gives none', () => {
     const t = run([
-      { type: 'agent_event', event: { type: 'approval_request', call_id: 'a1', name: 'run_command', text: 'pwd' }, terminal: 'Terminal 2' },
-      { type: 'agent_event', event: { type: 'approval_request', call_id: 'a2', name: 'run_command', text: 'pwd' } },
+      { type: 'agent_event', event: { type: 'approval_request', call_id: 'a1', name: 'run_command', text: 'pwd', terminal: 't2' }, terminal: 'Terminal 2' },
+      { type: 'agent_event', event: { type: 'approval_request', call_id: 'a2', name: 'run_command', text: 'pwd', terminal: 'main' }, terminal: 'Terminal 1' },
+      { type: 'agent_event', event: { type: 'approval_request', call_id: 'a3', name: 'run_command', text: 'pwd' } },
     ]);
     expect(t.items[0]).toMatchObject({ kind: 'approval', terminal: 'Terminal 2' });
-    expect(t.items[1]).not.toHaveProperty('terminal');
+    expect(t.items[1]).toMatchObject({ kind: 'approval', terminal: 'Terminal 1' });
+    expect(t.items[2]).not.toHaveProperty('terminal');
   });
 
   it('the first pending approval is the oldest one', () => {

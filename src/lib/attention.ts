@@ -29,6 +29,17 @@ export interface AttentionDecision {
   attention: 'critical' | 'informational';
 }
 
+/** The text of an event that should pass through the notification redactor, or null when there is none. */
+export function attentionText(event: AttentionEvent): string | null {
+  const text = event.type === 'turn_idle' ? event.lastText : event.text;
+  return typeof text === 'string' && text !== '' ? text : null;
+}
+
+/** The same event with its text replaced by an already-redacted body. */
+export function withAttentionText(event: AttentionEvent, text: string): AttentionEvent {
+  return event.type === 'turn_idle' ? { ...event, lastText: text } : { ...event, text };
+}
+
 /**
  * The notification for an event, or null when there is none: the setting is off, the window has focus, or a turn ended
  * with messages still queued.

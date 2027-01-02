@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,18 +14,27 @@ await new Promise((resolveListen, reject) => {
   server.listen(0, '127.0.0.1', resolveListen);
 });
 const port = server.address().port;
+const configDir = join(profile, 'config');
+await writeFile(join(configDir, 'settings.json'), JSON.stringify({
+  version: 1,
+  providers: [{
+    id: 'mock',
+    name: 'Mock',
+    chat_url: `http://127.0.0.1:${port}/v1/chat/completions`,
+    stream: true,
+    models: [{ id: 'mock-scenarios', source: 'custom' }],
+  }],
+  default_model: { provider_id: 'mock', model_id: 'mock-scenarios' },
+}, null, 2) + '\n');
 const env = { ...process.env };
 for (const key of Object.keys(env)) {
   if (/^(WATT|AGENT_TERM)_/i.test(key)) delete env[key];
 }
 Object.assign(env, {
-  WATT_CONFIG_DIR: join(profile, 'config'),
+  WATT_CONFIG_DIR: configDir,
   WATT_DATA_DIR: join(profile, 'data'),
   WATT_SECRETS_FILE: join(profile, 'secrets.json'),
   WATT_HISTFILE: join(profile, 'shell-history'),
-  WATT_LLM_URL: `http://127.0.0.1:${port}/v1/chat/completions`,
-  WATT_LLM_MODEL: 'mock-scenarios',
-  WATT_LLM_KEY: 'mock-local-only',
 });
 console.log(`Mock mode: isolated profile at ${profile}`);
 console.log(`Mock workspace: ${join(profile, 'workspace')}`);

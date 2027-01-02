@@ -712,7 +712,7 @@ export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, o
 
   // A save in flight: closing now would offer to discard a change that is being saved, and would drop its result. Esc, the
   // backdrop and Close are ignored until it settles.
-  const saving = editor?.saving === true || approvalSaving || limitsSaving;
+  const saving = editor?.saving === true || approvalSaving || limitsSaving || integrationSave.busy || deniedSave.busy || autoCompactSave.busy;
 
   // A tab request (the "Models refreshed" toast asks for Models): switch when its token changes. The token seen at
   // mount counts as seen, so a dialog that opens on Models does not switch again; a bump while open does.
@@ -1213,6 +1213,7 @@ export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, o
         applyView(v);
         setLimitsDraft(null);
         setLimitsSaving(false);
+        onChanged();
       },
       (e: unknown) => {
         setLimitsSaving(false);
@@ -1368,9 +1369,10 @@ export function SettingsDialog({ focusModel, reloadToken, tabRequest, onClose, o
 
   const aboutPanel = <AboutSection />;
 
-  // The MCP and Skills tabs load when shown: `active` says whether the tab is the selected one.
-  const mcpPanel = <McpTab active={tab === 'mcp'} />;
-  const skillsPanel = <SkillsTab active={tab === 'skills'} />;
+  // The MCP and Skills tabs load when shown: `active` says whether the tab is the selected one, and `locked` makes their
+  // edits read-only while settings.json is not in use (like Approvals and Limits).
+  const mcpPanel = <McpTab active={tab === 'mcp'} locked={approvalLocked} />;
+  const skillsPanel = <SkillsTab active={tab === 'skills'} locked={approvalLocked} />;
 
   return (
     <div

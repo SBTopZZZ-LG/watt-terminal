@@ -138,8 +138,8 @@ impl ChatTerminals {
             None => first.clone(),
         };
         let view = self.view_of(&chosen);
-        // The tag rule of `scoped`: only two or more terminals name theirs.
-        let terminal = (terminals.len() >= 2).then(|| chosen.id());
+        // Every approval card names its terminal, even when the chat has only one.
+        let terminal = Some(chosen.id());
         Ok(FileTarget { scope: chosen.fs_scope(), top: view.top_level(), terminal })
     }
 
@@ -199,7 +199,7 @@ impl AgentTools for ChatTerminals {
         };
         // With two or more terminals the result names its terminal (see `TerminalView::call`). One terminal: unchanged.
         let tag = (terminals.len() >= 2).then(|| chosen.id());
-        Ok(Some(Box::new(TerminalView { tools: self.view_of(&chosen), tag })))
+        Ok(Some(Box::new(TerminalView { tools: self.view_of(&chosen), tag, target: chosen.id() })))
     }
 
     fn call(&self, name: &str, args: &Value, expected_level: Option<u64>) -> Result<Value, String> {
@@ -326,6 +326,8 @@ impl AgentTools for NoTerminal {
 struct TerminalView {
     tools: Box<dyn AgentTools>,
     tag: Option<String>,
+    /// The id of this terminal, for approval cards even when it is the chat's only one.
+    target: String,
 }
 
 impl AgentTools for TerminalView {
@@ -416,6 +418,11 @@ impl AgentTools for TerminalView {
     /// The terminal's id, only when the chat has two or more (`tag` is set then): one terminal's events stay as they are.
     fn terminal_id(&self) -> Option<String> {
         self.tag.clone()
+    }
+
+    /// Approval cards always name the target terminal, even in a single-terminal chat.
+    fn approval_terminal(&self) -> Option<String> {
+        Some(self.target.clone())
     }
 
     fn call(&self, name: &str, args: &Value, expected_level: Option<u64>) -> Result<Value, String> {
@@ -951,14 +958,41 @@ mod tests {
     }
 
     #[test]
-    fn the_target_names_its_terminal_only_with_two_or_more() {
+    fn the_target_always_names_its_terminal() {
         let log: Log = Arc::default();
         let one = chat(ids_of(&[Fake::new("t1", TopLevel::default(), &log)]), Duration::from_secs(10));
-        assert_eq!(one.file_target(&json!({})).unwrap().terminal, None);
+        assert_eq!(one.file_target(&json!({})).unwrap().terminal.as_deref(), Some("t1"));
         let t1 = Fake::new("t1", TopLevel::default(), &log);
         let t2 = Fake::new("t2", TopLevel::default(), &log);
         let two = chat(ids_of(&[t1, t2]), Duration::from_secs(10));
         assert_eq!(two.file_target(&json!({})).unwrap().terminal.as_deref(), Some("t1"));
         assert_eq!(two.file_target(&json!({"terminal": "t2"})).unwrap().terminal.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn an_approval_card_names_the_only_terminal_of_a_single_terminal_chat() {
+        let log: Log = Arc::default();
+        let tools = chat(ids_of(&[Fake::new("t1", TopLevel::default(), &log)]), Duration::from_secs(10));
+        let gate = ApprovalGate::with_timeout(Duration::from_millis(50));
+        let events = Mutex::new(Vec::new());
+        let emit = |ev: AgentEvent| {
+            if let AgentEvent::ApprovalRequest { call_id, .. } = &ev {
+                assert!(gate.decide(call_id, true));
+            }
+            events.lock().unwrap().push(ev);
+        };
+        let ctx = AgentCtx::new(&tools, &gate, &emit);
+        assert!(ctx.call_tool("run_command", json!({"command": "pwd"})).is_ok());
+        let evs = events.lock().unwrap();
+        let card = evs.iter().find_map(|ev| match ev {
+            AgentEvent::ApprovalRequest { terminal, .. } => Some(terminal.clone()),
+            _ => None,
+        });
+        assert_eq!(card, Some(Some("t1".to_string())), "the approval card names its terminal");
+        let control = evs.iter().filter_map(|ev| match ev {
+            AgentEvent::AgentControl { terminal, .. } => Some(terminal.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(control, [None, None], "control events of a single-terminal chat stay unchanged");
     }
 }

@@ -8,6 +8,36 @@ function userText(message) {
   return '';
 }
 
+function messageText(message) {
+  const args = Array.isArray(message?.tool_calls)
+    ? message.tool_calls.map(call => typeof call?.function?.arguments === 'string' ? call.function.arguments : JSON.stringify(call?.function?.arguments ?? '')).join('\n')
+    : '';
+  return `${userText(message)}\n${args}`;
+}
+
+// Mirrors the app's chars/4 token estimate so the context meter and auto-compaction grow with the request.
+function estimate(input) {
+  const messages = Array.isArray(input?.messages) ? input.messages : [];
+  const chars = messages.map(messageText).join('\n').length + (input?.tools ? JSON.stringify(input.tools).length : 0);
+  return Math.max(1, Math.ceil(chars / 4));
+}
+
+const SUMMARY_TEXT = 'Mock compacted summary: earlier messages were summarised for testing.';
+// Watt sends a flattened transcript inside one user message. Only real user lines
+// script compaction; assistant help text and tool output mention the same markers.
+function compactionMarkers(messages) {
+  return messages.filter(m => m.role === 'user').map(userText).map(text => {
+    const lines = text.split(/\r?\n/).filter(line => /^User:\s?/.test(line)).map(line => line.replace(/^User:\s?/, ''));
+    return lines.length ? lines.join('\n') : text;
+  }).join('\n');
+}
+function isSummarizer(request) {
+  const tools = request?.tools;
+  if (tools && (!Array.isArray(tools) || tools.length > 0)) return false;
+  const first = Array.isArray(request?.messages) ? request.messages[0] : null;
+  return /context compaction/i.test(userText(first));
+}
+
 const tool = (name, args) => ({ name, args });
 const questions = { questions: [
   { header: 'Choice', question: 'Which option should the mock use?', options: [{ label: 'First', recommended: true }, { label: 'Second' }] },
@@ -19,8 +49,14 @@ const todos = [
   { content: 'Finish mock work', status: 'pending' },
 ];
 
-export function scenario(request) {
+export function scenario(request, { compactDelayMs = 8000 } = {}) {
   const messages = Array.isArray(request.messages) ? request.messages : [];
+  if (isSummarizer(request)) {
+    const conversation = compactionMarkers(messages);
+    if (conversation.includes('mock:compact-fail')) return { fault: 'http-500' };
+    if (conversation.includes('mock:compact-slow')) return { text: SUMMARY_TEXT, wait: compactDelayMs };
+    return { text: SUMMARY_TEXT };
+  }
   const start = messages.findLastIndex(m => m.role === 'user');
   const text = userText(messages[start]).trim();
   const match = /^mock:([\w-]+)(?:\s+([\s\S]*))?$/i.exec(text);
@@ -55,16 +91,23 @@ export function scenario(request) {
   if (name === 'malformed') return { fault: 'malformed' };
   if (name === 'stream-error') return { fault: 'stream-error' };
   if (name === 'http-429' || name === 'http-500' || name === 'http-400') return { fault: name };
+  if (name === 'usage') {
+    const arg = (match?.[2] ?? '').trim();
+    if (!/^[1-9]\d*$/.test(arg) || !Number.isSafeInteger(Number(arg))) return { text: 'Use mock:usage N where N is a positive integer prompt token count.' };
+    return { text: `Mock reply reporting ${arg} prompt tokens.`, usage: Number(arg) };
+  }
   if (name === 'empty') return { text: '' };
+  if (name === 'empty-once') return { text: '', retry: 'Mock reply after one empty reply.' };
   if (name === 'long') return { text: Array.from({ length: 100 }, (_, i) => `Paragraph ${i + 1}: mock output for scrolling and layout.`).join('\n\n'), delay: 5 };
-  return { text: 'Mock scenarios: mock:stream, mock:slow, mock:question, mock:approval, mock:todo, mock:terminal, mock:invalid, mock:vision, mock:timeout, mock:disconnect, mock:malformed, mock:stream-error, mock:http-400, mock:http-429, mock:http-500, mock:empty, mock:long. Call any tool with mock:tool NAME {"argument":"value"}.' };
+  return { text: 'Mock scenarios: mock:stream, mock:slow, mock:question, mock:approval, mock:todo, mock:terminal, mock:invalid, mock:vision, mock:timeout, mock:disconnect, mock:malformed, mock:stream-error, mock:http-400, mock:http-429, mock:http-500, mock:usage N, mock:empty, mock:empty-once, mock:long. Put mock:compact-fail or mock:compact-slow in a user message to script compaction. Call any tool with mock:tool NAME {"argument":"value"}.' };
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const chunk = delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`;
 function pieces(text, size = 12) { return text.match(new RegExp(`[\\s\\S]{1,${size}}`, 'g')) ?? []; }
 
-export function createProvider() {
+export function createProvider({ compactDelayMs = 8000 } = {}) {
+  const emptyOnce = new Map();
   return http.createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return; }
     let body = '';
@@ -74,7 +117,18 @@ export function createProvider() {
         if (body.length > 32 * 1024 * 1024) { res.writeHead(413).end(); return; }
       }
       const input = JSON.parse(body);
-      const result = scenario(input);
+      let result = scenario(input, { compactDelayMs });
+      if (result.retry) {
+        const messages = Array.isArray(input.messages) ? input.messages : [];
+        const lastUser = messages.findLastIndex(m => m.role === 'user');
+        const key = `${userText(messages[lastUser])}\0${messages.length}`;
+        const first = !emptyOnce.has(key);
+        if (emptyOnce.size > 200) emptyOnce.delete(emptyOnce.keys().next().value);
+        emptyOnce.set(key, true);
+        result = first ? { text: '' } : { text: result.retry };
+      }
+      const promptTokens = result.usage ?? estimate(input);
+      if (result.wait) await sleep(result.wait);
       if (result.fault === 'vision') {
         res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: 'Images are not supported by this mock model.' } })); return;
       }
@@ -93,7 +147,7 @@ export function createProvider() {
       const message = { role: 'assistant', content: result.text ?? null, ...(result.reasoning ? { reasoning_content: result.reasoning } : {}), ...(call ? { tool_calls: [call] } : {}) };
       if (!input.stream) {
         if (result.fault === 'stream-error') { res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: 'Scripted provider failure' } })); return; }
-        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message, finish_reason: call ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 300, completion_tokens: 25 } })); return;
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message, finish_reason: call ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: promptTokens, completion_tokens: 25 } })); return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
       if (result.fault === 'stream-error') {
@@ -112,7 +166,7 @@ export function createProvider() {
         res.write(chunk(delta));
         if (result.delay) await sleep(result.delay);
       }
-      if (!res.destroyed) res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: call ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 300, completion_tokens: 25 } })}\n\ndata: [DONE]\n\n`);
+      if (!res.destroyed) res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: call ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: promptTokens, completion_tokens: 25 } })}\n\ndata: [DONE]\n\n`);
     } catch {
       if (!res.headersSent) res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: 'Invalid mock request' } }));
       else res.destroy();
